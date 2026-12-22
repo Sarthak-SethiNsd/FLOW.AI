@@ -1,182 +1,129 @@
-import { doc, getDoc, runTransaction } from 'firebase/firestore';
-import { db } from '@/lib/firebase';
+﻿/**
+ * Server-Side Quota Engine — FLOW.AI Rolling 7-Day Token Limit
+ *
+ * Uses Firebase Admin SDK (NOT the client SDK) so all Firestore reads/writes
+ * are performed with service-account privileges and bypass Security Rules.
+ * This is the correct pattern for trusted server-side enforcement.
+ *
+ * Firestore document path: users/{uid}/aiUsage/current
+ *
+ * Fields stored:
+ *   windowStartedAt        — ISO string, start of the active 7-day window
+ *   windowExpiresAt        — ISO string, end of the active 7-day window
+ *   tokensUsed             — Total tokens actually consumed (reconciled)
+ *   reservedTokens         — Tokens held by in-flight requests (pre-Groq)
+ *   requestCount           — Count of successfully completed requests
+ *   activeReservationsCount— Count of currently in-flight requests
+ *   lastRequestAt          — ISO string, timestamp of most recent request
+ *   updatedAt              — ISO string, last write timestamp
+ */
+
+import { getAdminDb } from '@/lib/firebaseAdmin';
+
+export const TOTAL_QUOTA            = 15000;
+export const MIN_ADMISSION_TOKENS   = 2250;   // 15% of 15,000
+export const MAX_REQUEST_TOKEN_BUDGET = 2750; // worst-case single request
+export const WINDOW_DURATION_MS     = 7 * 24 * 60 * 60 * 1000;
 
 /**
- * Total 7-day rolling window quota in tokens.
+ * Returns the Admin SDK DocumentReference for a user's quota document.
  */
-export const TOTAL_QUOTA = 15000;
-
-/**
- * 15% admission threshold.
- * 15% of 15,000 = 2,250 tokens.
- * A request is admitted ONLY if available balance before admission is >= 2,250 tokens.
- */
-export const MIN_ADMISSION_TOKENS = 2250;
-
-/**
- * Server-side maximum token budget for a single chatbot request: 2,750 tokens.
- * Rationale:
- * - System prompt (fixed rules + website asanas list + active asana context): ~1,550 tokens
- * - Chat history window (last 6 messages max): ~400 tokens
- * - User message limit (capped at 400 chars, ~100 tokens max)
- * - Groq max_completion_tokens: configured at 400 tokens
- * Total worst-case actual consumption: ~2,450 tokens.
- * 2,750 tokens provides a safe, conservative ceiling while preventing concurrent requests
- * from collectively exceeding 15,000 tokens.
- */
-export const MAX_REQUEST_TOKEN_BUDGET = 2750;
-
-/**
- * Rolling window length: exactly 7 days in milliseconds.
- */
-export const WINDOW_DURATION_MS = 7 * 24 * 60 * 60 * 1000;
-
-/**
- * Helper to get the user's aiUsage document reference in Firestore.
- */
-export function getAiUsageDocRef(uid) {
-  return doc(db, 'users', uid, 'aiUsage', 'current');
+function getAiUsageDocRef(uid) {
+  return getAdminDb().collection('users').doc(uid).collection('aiUsage').doc('current');
 }
 
 /**
  * Reads public quota status for the user without mutating Firestore.
- * Strictly calculates remaining percentage and never returns raw token counts.
+ * Never returns raw token counts — only the public fields.
  */
 export async function getUserQuotaStatus(uid) {
-  try {
-    const docRef = getAiUsageDocRef(uid);
-    const snap = await getDoc(docRef);
+  const docRef = getAiUsageDocRef(uid);
+  const snap   = await docRef.get();
 
-    if (!snap.exists()) {
-      return {
-        remainingPercentage: 100,
-        windowExpiresAt: null,
-        hasActiveWindow: false,
-        isLowQuota: false
-      };
-    }
-
-    const data = snap.data();
-    const now = Date.now();
-    const windowExpiresAtMs = data.windowExpiresAt ? new Date(data.windowExpiresAt).getTime() : 0;
-
-    // If window has expired, treat user as having full 100% until next accepted request
-    if (!windowExpiresAtMs || now >= windowExpiresAtMs) {
-      return {
-        remainingPercentage: 100,
-        windowExpiresAt: null,
-        hasActiveWindow: false,
-        isLowQuota: false
-      };
-    }
-
-    const tokensUsed = Number(data.tokensUsed) || 0;
-    const reservedTokens = Number(data.reservedTokens) || 0;
-    const effectiveCommitted = tokensUsed + reservedTokens;
-    const tokensAvailable = Math.max(0, TOTAL_QUOTA - effectiveCommitted);
-    const remainingPercentage = Math.max(0, Math.min(100, Math.round((tokensAvailable / TOTAL_QUOTA) * 100)));
-    const isLowQuota = tokensAvailable < MIN_ADMISSION_TOKENS || remainingPercentage < 15;
-
-    return {
-      remainingPercentage,
-      windowExpiresAt: data.windowExpiresAt,
-      hasActiveWindow: true,
-      isLowQuota
-    };
-  } catch (err) {
-    console.error('[quota] Error fetching quota status:', err);
-    return {
-      remainingPercentage: 100,
-      windowExpiresAt: null,
-      hasActiveWindow: false,
-      isLowQuota: false
-    };
+  if (!snap.exists) {
+    return { remainingPercentage: 100, windowExpiresAt: null, hasActiveWindow: false, isLowQuota: false };
   }
+
+  const data             = snap.data();
+  const now              = Date.now();
+  const windowExpiresAtMs = data.windowExpiresAt ? new Date(data.windowExpiresAt).getTime() : 0;
+
+  if (!windowExpiresAtMs || now >= windowExpiresAtMs) {
+    return { remainingPercentage: 100, windowExpiresAt: null, hasActiveWindow: false, isLowQuota: false };
+  }
+
+  const tokensUsed        = Number(data.tokensUsed)      || 0;
+  const reservedTokens    = Number(data.reservedTokens)  || 0;
+  const effectiveCommitted = tokensUsed + reservedTokens;
+  const tokensAvailable   = Math.max(0, TOTAL_QUOTA - effectiveCommitted);
+  const remainingPercentage = Math.max(0, Math.min(100, Math.round((tokensAvailable / TOTAL_QUOTA) * 100)));
+  const isLowQuota        = tokensAvailable < MIN_ADMISSION_TOKENS || remainingPercentage < 15;
+
+  return { remainingPercentage, windowExpiresAt: data.windowExpiresAt, hasActiveWindow: true, isLowQuota };
 }
 
 /**
- * STEP 1: Pre-Groq Atomic Reservation Transaction
- * Atomically:
- * 1. Checks if an active rolling 7-day window exists or has expired.
- * 2. If expired or non-existent, calculates state with fresh 15,000 allowance.
- * 3. Checks the 15% admission threshold (tokensAvailable >= 2,250 tokens).
- * 4. If remaining < 15%, rejects the request BEFORE calling Groq.
- * 5. If admitted, atomically reserves MAX_REQUEST_TOKEN_BUDGET (2,750 tokens),
- *    preventing concurrent requests from collectively exceeding the 15,000 quota.
- * 6. Records whether this is a new window initialization.
+ * STEP 1 — Pre-Groq Atomic Reservation Transaction
  *
- * Returns: { admitted: boolean, isNewWindow: boolean, windowExpiresAt: string, remainingPercentage: number, isLowQuota: boolean }
+ * Atomically:
+ *  1. Checks / initialises the rolling 7-day window.
+ *  2. Applies the 15% admission threshold.
+ *  3. If admitted, reserves MAX_REQUEST_TOKEN_BUDGET tokens and increments
+ *     activeReservationsCount so concurrent siblings can see this reservation.
+ *
+ * Returns { admitted, isNewWindow, windowExpiresAt, hasActiveWindow, remainingPercentage, isLowQuota }
  */
 export async function reserveQuotaAtomic(uid) {
   const docRef = getAiUsageDocRef(uid);
+  const db     = getAdminDb();
 
-  return await runTransaction(db, async (transaction) => {
+  return db.runTransaction(async (transaction) => {
     const docSnap = await transaction.get(docRef);
-    const nowMs = Date.now();
-    const nowIso = new Date(nowMs).toISOString();
+    const nowMs   = Date.now();
+    const nowIso  = new Date(nowMs).toISOString();
 
     let isNewWindow = false;
-    let windowStartedAt;
-    let windowExpiresAt;
-    let tokensUsed = 0;
-    let reservedTokens = 0;
-    let requestCount = 0;
+    let windowStartedAt, windowExpiresAt;
+    let tokensUsed = 0, reservedTokens = 0, requestCount = 0, previousActiveCount = 0;
 
-    if (!docSnap.exists()) {
-      isNewWindow = true;
+    if (!docSnap.exists) {
+      isNewWindow     = true;
       windowStartedAt = nowIso;
       windowExpiresAt = new Date(nowMs + WINDOW_DURATION_MS).toISOString();
     } else {
-      const currentData = docSnap.data();
-      const existingExpiresMs = currentData.windowExpiresAt ? new Date(currentData.windowExpiresAt).getTime() : 0;
+      const d = docSnap.data();
+      const existingExpiresMs = d.windowExpiresAt ? new Date(d.windowExpiresAt).getTime() : 0;
 
       if (!existingExpiresMs || nowMs >= existingExpiresMs) {
-        // Window expired — start fresh 7-day window
-        isNewWindow = true;
+        // Expired — start a fresh window
+        isNewWindow     = true;
         windowStartedAt = nowIso;
         windowExpiresAt = new Date(nowMs + WINDOW_DURATION_MS).toISOString();
-        tokensUsed = 0;
-        reservedTokens = 0;
-        requestCount = 0;
       } else {
-        // Active window
-        windowStartedAt = currentData.windowStartedAt;
-        windowExpiresAt = currentData.windowExpiresAt;
-        tokensUsed = Number(currentData.tokensUsed) || 0;
-        reservedTokens = Number(currentData.reservedTokens) || 0;
-        requestCount = Number(currentData.requestCount) || 0;
+        windowStartedAt     = d.windowStartedAt;
+        windowExpiresAt     = d.windowExpiresAt;
+        tokensUsed          = Number(d.tokensUsed)               || 0;
+        reservedTokens      = Number(d.reservedTokens)           || 0;
+        requestCount        = Number(d.requestCount)             || 0;
+        previousActiveCount = Number(d.activeReservationsCount)  || 0;
       }
     }
 
-    // Available tokens before reservation
-    const effectiveCommitted = tokensUsed + reservedTokens;
-    const tokensAvailable = Math.max(0, TOTAL_QUOTA - effectiveCommitted);
+    // 15% admission check
+    const effectiveCommitted  = tokensUsed + reservedTokens;
+    const tokensAvailable     = Math.max(0, TOTAL_QUOTA - effectiveCommitted);
     const remainingPercentage = Math.max(0, Math.min(100, Math.round((tokensAvailable / TOTAL_QUOTA) * 100)));
 
-    // 15% hard admission barrier (2,250 tokens)
     if (tokensAvailable < MIN_ADMISSION_TOKENS || remainingPercentage < 15) {
-      return {
-        admitted: false,
-        isNewWindow: false,
-        windowExpiresAt,
-        hasActiveWindow: true,
-        remainingPercentage,
-        isLowQuota: true
-      };
+      return { admitted: false, isNewWindow: false, windowExpiresAt, hasActiveWindow: true, remainingPercentage, isLowQuota: true };
     }
 
-    // Check if remaining capacity can safely absorb the reservation
+    // Atomically reserve budget and increment in-flight counter
     const newReservedTokens = reservedTokens + MAX_REQUEST_TOKEN_BUDGET;
+    // On a new/reset window the previous activeReservationsCount is irrelevant
+    const baseActiveCount   = isNewWindow ? 0 : previousActiveCount;
+    const newActiveCount    = baseActiveCount + 1;
 
-    // Read activeReservationsCount from the existing document (0 for a new window)
-    const previousActiveCount = docSnap.exists()
-      ? (Number(docSnap.data().activeReservationsCount) || 0)
-      : 0;
-    // On a new/reset window the previous count is irrelevant — start from 0
-    const baseActiveCount = isNewWindow ? 0 : previousActiveCount;
-    const newActiveCount = baseActiveCount + 1;
-
-    // Atomically commit the reservation (including the incremented activeReservationsCount)
     transaction.set(docRef, {
       windowStartedAt,
       windowExpiresAt,
@@ -185,63 +132,56 @@ export async function reserveQuotaAtomic(uid) {
       requestCount,
       activeReservationsCount: newActiveCount,
       lastRequestAt: nowIso,
-      updatedAt: nowIso
+      updatedAt: nowIso,
     }, { merge: true });
 
-    const postReservationAvailable = Math.max(0, TOTAL_QUOTA - (tokensUsed + newReservedTokens));
-    const postRemainingPercentage = Math.max(0, Math.min(100, Math.round((postReservationAvailable / TOTAL_QUOTA) * 100)));
+    const postAvailable         = Math.max(0, TOTAL_QUOTA - (tokensUsed + newReservedTokens));
+    const postRemainingPct      = Math.max(0, Math.min(100, Math.round((postAvailable / TOTAL_QUOTA) * 100)));
 
     return {
       admitted: true,
       isNewWindow,
       windowExpiresAt,
       hasActiveWindow: true,
-      remainingPercentage: postRemainingPercentage,
-      isLowQuota: postReservationAvailable < MIN_ADMISSION_TOKENS
+      remainingPercentage: postRemainingPct,
+      isLowQuota: postAvailable < MIN_ADMISSION_TOKENS,
     };
   });
 }
 
 /**
- * STEP 2: Post-Groq Reconciliation Transaction
+ * STEP 2 — Post-Groq Reconciliation Transaction
+ *
  * When Groq succeeds:
- * 1. Decrements reservedTokens by MAX_REQUEST_TOKEN_BUDGET.
- * 2. Increments tokensUsed by actualTokens consumed.
- * 3. Increments requestCount by 1.
- * 4. Ensures tokensUsed is clamped to TOTAL_QUOTA if exceeded.
+ *  1. Releases MAX_REQUEST_TOKEN_BUDGET from reservedTokens.
+ *  2. Adds actual token consumption to tokensUsed.
+ *  3. Increments requestCount.
+ *  4. Decrements activeReservationsCount.
  *
  * Returns updated public quota state (percentage only, no raw tokens).
  */
 export async function reconcileQuotaAtomic(uid, actualTokens) {
   const docRef = getAiUsageDocRef(uid);
+  const db     = getAdminDb();
 
-  return await runTransaction(db, async (transaction) => {
+  return db.runTransaction(async (transaction) => {
     const docSnap = await transaction.get(docRef);
-    if (!docSnap.exists()) {
-      return {
-        remainingPercentage: 100,
-        windowExpiresAt: null,
-        hasActiveWindow: false,
-        isLowQuota: false
-      };
+    if (!docSnap.exists) {
+      return { remainingPercentage: 100, windowExpiresAt: null, hasActiveWindow: false, isLowQuota: false };
     }
 
-    const currentData = docSnap.data();
-    const nowIso = new Date().toISOString();
+    const d              = docSnap.data();
+    const nowIso         = new Date().toISOString();
+    const previousUsed   = Number(d.tokensUsed)               || 0;
+    const previousReserved = Number(d.reservedTokens)         || 0;
+    const previousRequests = Number(d.requestCount)           || 0;
+    const previousActiveCount = Number(d.activeReservationsCount) || 0;
 
-    const previousUsed = Number(currentData.tokensUsed) || 0;
-    const previousReserved = Number(currentData.reservedTokens) || 0;
-    const previousRequests = Number(currentData.requestCount) || 0;
-    const previousActiveCount = Number(currentData.activeReservationsCount) || 0;
-
-    // Release reservation and decrement in-flight counter
-    const newReserved = Math.max(0, previousReserved - MAX_REQUEST_TOKEN_BUDGET);
+    const newReserved   = Math.max(0, previousReserved   - MAX_REQUEST_TOKEN_BUDGET);
     const newActiveCount = Math.max(0, previousActiveCount - 1);
-
-    // Add actual consumption, safely bounded
-    const consumed = Math.max(0, Number(actualTokens) || 0);
-    const newUsed = Math.min(TOTAL_QUOTA, previousUsed + consumed);
-    const newRequests = previousRequests + 1;
+    const consumed      = Math.max(0, Number(actualTokens) || 0);
+    const newUsed       = Math.min(TOTAL_QUOTA, previousUsed + consumed);
+    const newRequests   = previousRequests + 1;
 
     transaction.update(docRef, {
       tokensUsed: newUsed,
@@ -249,66 +189,56 @@ export async function reconcileQuotaAtomic(uid, actualTokens) {
       requestCount: newRequests,
       activeReservationsCount: newActiveCount,
       lastRequestAt: nowIso,
-      updatedAt: nowIso
+      updatedAt: nowIso,
     });
 
-    const tokensAvailable = Math.max(0, TOTAL_QUOTA - (newUsed + newReserved));
+    const tokensAvailable     = Math.max(0, TOTAL_QUOTA - (newUsed + newReserved));
     const remainingPercentage = Math.max(0, Math.min(100, Math.round((tokensAvailable / TOTAL_QUOTA) * 100)));
-    const isLowQuota = tokensAvailable < MIN_ADMISSION_TOKENS || remainingPercentage < 15;
+    const isLowQuota          = tokensAvailable < MIN_ADMISSION_TOKENS || remainingPercentage < 15;
 
-    return {
-      remainingPercentage,
-      windowExpiresAt: currentData.windowExpiresAt,
-      hasActiveWindow: true,
-      isLowQuota
-    };
+    return { remainingPercentage, windowExpiresAt: d.windowExpiresAt, hasActiveWindow: true, isLowQuota };
   });
 }
 
 /**
- * STEP 3: Rollback on Groq Failure
- * If Groq call fails or throws:
- * 1. Releases reservedTokens by MAX_REQUEST_TOKEN_BUDGET.
- * 2. If this was the user's first request and the window was created specifically
- *    for it (requestCount === 0 and tokensUsed === 0), deletes/resets the window
- *    so it does NOT leave behind an active 7-day window.
+ * STEP 3 — Rollback on Groq Failure
+ *
+ * Releases this request's reservation. Deletes the document ONLY when:
+ *   - This reservation created the window (isNewWindow === true)
+ *   - After decrementing, no other active reservations remain
+ *   - No successful requests have ever been recorded
+ *
+ * This prevents a failing concurrent first request from wiping a window
+ * that a sibling request — still in-flight — legitimately reserved.
  */
 export async function rollbackReservationAtomic(uid, isNewWindow = false) {
   const docRef = getAiUsageDocRef(uid);
+  const db     = getAdminDb();
 
   try {
-    await runTransaction(db, async (transaction) => {
+    await db.runTransaction(async (transaction) => {
       const docSnap = await transaction.get(docRef);
-      if (!docSnap.exists()) return;
+      if (!docSnap.exists) return;
 
-      const currentData = docSnap.data();
-      const previousRequests = Number(currentData.requestCount) || 0;
-      const previousUsed = Number(currentData.tokensUsed) || 0;
-      const previousReserved = Number(currentData.reservedTokens) || 0;
-      const previousActiveCount = Number(currentData.activeReservationsCount) || 0;
+      const d = docSnap.data();
+      const previousRequests    = Number(d.requestCount)             || 0;
+      const previousUsed        = Number(d.tokensUsed)               || 0;
+      const previousReserved    = Number(d.reservedTokens)           || 0;
+      const previousActiveCount = Number(d.activeReservationsCount)  || 0;
 
-      // Decrement the in-flight counter for THIS request's reservation
       const newActiveCount = Math.max(0, previousActiveCount - 1);
-      const newReserved = Math.max(0, previousReserved - MAX_REQUEST_TOKEN_BUDGET);
+      const newReserved    = Math.max(0, previousReserved    - MAX_REQUEST_TOKEN_BUDGET);
 
-      // Only delete the document when ALL of the following hold:
-      //   1. This reservation created the window (isNewWindow === true)
-      //   2. After decrementing, no other active reservations remain (newActiveCount === 0)
-      //   3. No successful requests have ever been recorded (requestCount === 0)
-      //      (requestCount only increments in reconcileQuotaAtomic on Groq success)
-      //
-      // This prevents a failing first request from wiping a window that a
-      // concurrent sibling request — still in-flight — legitimately reserved.
+      // Only delete when: this created the window AND we are the last in-flight AND no successes yet
       if (isNewWindow && newActiveCount === 0 && previousRequests === 0 && previousUsed === 0) {
         transaction.delete(docRef);
         return;
       }
 
-      // Otherwise just release this request's reservation and update the counters
       transaction.update(docRef, {
         reservedTokens: newReserved,
         activeReservationsCount: newActiveCount,
-        updatedAt: new Date().toISOString()
+        updatedAt: new Date().toISOString(),
       });
     });
   } catch (err) {

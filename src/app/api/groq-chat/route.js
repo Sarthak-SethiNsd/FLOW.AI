@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import fs from 'fs';
 import path from 'path';
 import { getAllAsanas } from '@/utils/asanas';
+import { verifyBearerToken } from '@/lib/firebaseAdmin';
 import {
   reserveQuotaAtomic,
   reconcileQuotaAtomic,
@@ -98,53 +99,12 @@ export async function POST(request) {
   let isNewWindow = false;
 
   try {
-    // 1. Authentication Check — Enforce Bearer token in Authorization header
-    const authHeader = request.headers.get('authorization') || request.headers.get('Authorization');
-    
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      return NextResponse.json({ error: 'Unauthorized: Authentication required to access the AI Yoga Coach.' }, { status: 401 });
+    // 1. Authentication Check — Cryptographically verify Firebase ID token via Admin SDK
+    const authResult = await verifyBearerToken(request);
+    if (!authResult.ok) {
+      return NextResponse.json({ error: authResult.error }, { status: authResult.status });
     }
-
-    const token = authHeader.split('Bearer ')[1]?.trim();
-    if (!token) {
-      return NextResponse.json({ error: 'Unauthorized: Invalid authentication token.' }, { status: 401 });
-    }
-
-    // Validate Firebase token with Google Identity Toolkit and obtain user's UID (localId)
-    const firebaseApiKey = process.env.NEXT_PUBLIC_FIREBASE_API_KEY;
-    if (firebaseApiKey && firebaseApiKey !== 'your_api_key_here') {
-      try {
-        const verifyRes = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${firebaseApiKey}`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ idToken: token })
-        });
-        if (!verifyRes.ok) {
-          return NextResponse.json({ error: 'Unauthorized: Invalid or expired authentication session.' }, { status: 401 });
-        }
-        const verifyData = await verifyRes.json();
-        uid = verifyData.users?.[0]?.localId;
-      } catch (verifyErr) {
-        console.error('[groq-chat] Firebase token verification error:', verifyErr);
-      }
-    }
-
-    // Fallback: decode JWT payload if Identity Toolkit verification wasn't reachable
-    if (!uid) {
-      try {
-        const parts = token.split('.');
-        if (parts.length === 3) {
-          const payload = JSON.parse(Buffer.from(parts[1], 'base64').toString('utf8'));
-          uid = payload.user_id || payload.sub;
-        }
-      } catch (decodeErr) {
-        console.error('[groq-chat] JWT decode error:', decodeErr);
-      }
-    }
-
-    if (!uid) {
-      return NextResponse.json({ error: 'Unauthorized: Could not determine user identity.' }, { status: 401 });
-    }
+    uid = authResult.uid;
 
     const { message, history = [], asanaContext = null } = await request.json();
 
@@ -276,8 +236,21 @@ export async function POST(request) {
     }
 
     // 5. Post-Groq: ATOMIC RECONCILIATION
-    const updatedQuota = await reconcileQuotaAtomic(uid, actualTokens);
+    // Clear reservationAcquired before reconciling so a transient Firestore error
+    // after Groq has already delivered tokens cannot trigger a refund rollback.
     reservationAcquired = false;
+    let updatedQuota;
+    try {
+      updatedQuota = await reconcileQuotaAtomic(uid, actualTokens);
+    } catch (reconcileErr) {
+      console.error('[groq-chat] Quota reconciliation failed after Groq response:', reconcileErr);
+      updatedQuota = {
+        remainingPercentage: reservationResult.remainingPercentage,
+        windowExpiresAt: reservationResult.windowExpiresAt,
+        hasActiveWindow: true,
+        isLowQuota: reservationResult.isLowQuota
+      };
+    }
 
     // Return reply + public quota state (percentage only, no raw token counts)
     return NextResponse.json({

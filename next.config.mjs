@@ -7,6 +7,7 @@ const nextConfig = {
   outputFileTracingIncludes: {
     '/*': ['./public/asanas/**/*', './public/content/**/*'],
   },
+  serverExternalPackages: ['firebase-admin'],
 };
 
 export default nextConfig;
