@@ -4,6 +4,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { MessageSquare, X, Send, Loader2, LogIn, Sparkles } from 'lucide-react';
 import { useAuth } from '@/context/AuthContext';
 import { useLanguage } from '@/context/LanguageContext';
+import ChatbotMarkdown from '@/components/ChatbotMarkdown';
 
 // ---------------------------------------------------------------------------
 // Recommendation Note Component
@@ -376,13 +377,17 @@ export default function Chatbot({ asanaContext = null, variant = 'floating', pos
                   {messages.map((msg, index) => (
                     <div
                       key={index}
-                      className={`max-w-[80%] px-3 py-2.5 rounded-lg leading-relaxed ${
+                      className={`max-w-[80%] min-w-0 px-3 py-2.5 rounded-lg leading-relaxed ${
                         msg.role === 'user'
                           ? 'bg-flow-green/20 text-white border border-flow-green/25 self-end rounded-br-none'
                           : 'bg-[#21262d] text-gray-300 border border-[#30363d] self-start rounded-bl-none'
                       }`}
                     >
-                      {msg.content}
+                      {msg.role === 'assistant' ? (
+                        <ChatbotMarkdown content={msg.content} />
+                      ) : (
+                        msg.content
+                      )}
                     </div>
                   ))}
                   {isLoading && (
@@ -539,13 +544,17 @@ export default function Chatbot({ asanaContext = null, variant = 'floating', pos
                   {messages.map((msg, index) => (
                     <div
                       key={index}
-                      className={`max-w-[85%] px-3.5 py-2.5 rounded-lg leading-relaxed ${
+                      className={`max-w-[85%] min-w-0 px-3.5 py-2.5 rounded-lg leading-relaxed ${
                         msg.role === 'user'
                           ? 'bg-flow-green/20 text-white border border-flow-green/25 self-end rounded-br-none'
                           : 'bg-[#21262d] text-gray-300 border border-[#30363d] self-start rounded-bl-none'
                       }`}
                     >
-                      {msg.content}
+                      {msg.role === 'assistant' ? (
+                        <ChatbotMarkdown content={msg.content} />
+                      ) : (
+                        msg.content
+                      )}
                     </div>
                   ))}
                   {isLoading && (
@@ -684,13 +693,17 @@ export default function Chatbot({ asanaContext = null, variant = 'floating', pos
                 {messages.map((msg, index) => (
                   <div
                     key={index}
-                    className={`max-w-[80%] px-3 py-2.5 rounded-lg leading-relaxed ${
+                    className={`max-w-[80%] min-w-0 px-3 py-2.5 rounded-lg leading-relaxed ${
                       msg.role === 'user'
                         ? 'bg-flow-green/20 text-white border border-flow-green/25 self-end rounded-br-none'
                         : 'bg-[#21262d] text-gray-300 border border-[#30363d] self-start rounded-bl-none'
                     }`}
                   >
-                    {msg.content}
+                    {msg.role === 'assistant' ? (
+                      <ChatbotMarkdown content={msg.content} />
+                    ) : (
+                      msg.content
+                    )}
                   </div>
                 ))}
                 {isLoading && (
