@@ -607,6 +607,7 @@ export default function PracticeClient({ asana }) {
           <Chatbot
             variant="workspace"
             asanaContext={{
+              id: asana.id,
               name: localizedAsana.name,
               sanskrit: localizedAsana.sanskrit,
               currentStep: currentStepIndex + 1,

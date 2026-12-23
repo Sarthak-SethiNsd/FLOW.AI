@@ -1,13 +1,21 @@
 import { NextResponse } from 'next/server';
 import fs from 'fs';
 import path from 'path';
-import { getAllAsanas } from '@/utils/asanas';
+import { getAllAsanas, getAsanaById } from '@/utils/asanas';
 import { verifyBearerToken } from '@/lib/firebaseAdmin';
 import {
   reserveQuotaAtomic,
   reconcileQuotaAtomic,
-  rollbackReservationAtomic
+  markPendingReconciliationAtomic,
+  rollbackReservationAtomic,
 } from '@/lib/quota';
+import {
+  MAX_COMPLETION_TOKENS,
+  validateAndNormalizeMessage,
+  validateAndNormalizeHistory,
+  resolveTrustedAsanaContext,
+  fitMessagesWithinBudget,
+} from '@/lib/chatValidation';
 
 const DEFAULT_AI_YOGA_COACH_PROMPT = `You are AI Yoga Coach, the assistant for this yoga application. You are a supportive yoga guide, not a general chatbot and not a medical professional.
 
@@ -69,12 +77,18 @@ Respond in the same language the user used.
 ## Style
 Supportive, professional, encouraging, concise. No repetition. Bullets for benefits; numbered lists only for multi-asana recommendations. No unsolicited extras.`;
 
+const RECONCILE_RETRY_DELAYS_MS = [0, 150, 400];
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function getWebsiteSupportedAsanasText() {
   try {
     const allAsanas = getAllAsanas();
     const seen = new Set();
     const groups = { Beginner: [], Intermediate: [], Advanced: [] };
-    
+
     for (const a of allAsanas) {
       if (!a?.name || seen.has(a.name)) continue;
       seen.add(a.name);
@@ -82,9 +96,9 @@ function getWebsiteSupportedAsanasText() {
       if (!groups[diff]) groups[diff] = [];
       groups[diff].push(a.name);
     }
-    
+
     return Object.entries(groups)
-      .filter(([_, list]) => list.length > 0)
+      .filter(([, list]) => list.length > 0)
       .map(([level, list]) => `${level}: ${list.join(', ')}`)
       .join('\n');
   } catch (err) {
@@ -93,10 +107,48 @@ function getWebsiteSupportedAsanasText() {
   }
 }
 
+function loadSystemPrompt() {
+  let systemPrompt = DEFAULT_AI_YOGA_COACH_PROMPT;
+  const promptPath = path.join(process.cwd(), 'prompts', 'yoga_coach_system_prompt.txt');
+  if (fs.existsSync(promptPath)) {
+    try {
+      systemPrompt = fs.readFileSync(promptPath, 'utf8');
+    } catch (err) {
+      console.error('Failed to read system prompt file:', err);
+    }
+  }
+
+  const supportedAsanasText = getWebsiteSupportedAsanasText();
+  if (systemPrompt.includes('{{SUPPORTED_ASANAS}}')) {
+    systemPrompt = systemPrompt.replace('{{SUPPORTED_ASANAS}}', supportedAsanasText);
+  }
+  return systemPrompt;
+}
+
+/**
+ * Retries idempotent reconciliation briefly on transient Firestore errors.
+ * Returns { ok: true, quota } on success or { ok: false, error } if all attempts fail.
+ */
+async function reconcileWithRetry(uid, reservationId, actualTokens) {
+  let lastError = null;
+  for (const delay of RECONCILE_RETRY_DELAYS_MS) {
+    if (delay > 0) await sleep(delay);
+    try {
+      const updatedQuota = await reconcileQuotaAtomic(uid, reservationId, actualTokens);
+      return { ok: true, quota: updatedQuota };
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  return { ok: false, error: lastError };
+}
+
 export async function POST(request) {
   let uid = null;
-  let reservationAcquired = false;
+  let reservationId = null;
   let isNewWindow = false;
+  let groqSucceeded = false;
+  let reservationSettled = false;
 
   try {
     // 1. Authentication Check — Cryptographically verify Firebase ID token via Admin SDK
@@ -106,11 +158,7 @@ export async function POST(request) {
     }
     uid = authResult.uid;
 
-    const { message, history = [], asanaContext = null } = await request.json();
-
     const apiKey = process.env.GROQ_API_KEY;
-    // Model is configurable via GROQ_MODEL env var.
-    // Intended value: openai/gpt-oss-20b
     const model = process.env.GROQ_MODEL || 'openai/gpt-oss-20b';
     const isAssistantEnabled = process.env.NEXT_PUBLIC_ENABLE_AI_ASSISTANT === 'true';
 
@@ -123,11 +171,56 @@ export async function POST(request) {
       return NextResponse.json({ error: 'AI model is not configured' }, { status: 503 });
     }
 
-    if (!message || typeof message !== 'string' || !message.trim()) {
-      return NextResponse.json({ error: 'Message is required' }, { status: 400 });
+    // Parse request JSON safely
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      return NextResponse.json({ error: 'Invalid JSON request body.' }, { status: 400 });
     }
 
-    // 2. Pre-Groq: ATOMIC RESERVATION (15% admission threshold check + safe token budget reservation)
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return NextResponse.json({ error: 'Invalid request payload.' }, { status: 400 });
+    }
+
+    // 2. Validate & normalize user message, chat history, and asana context BEFORE quota reservation
+    const messageResult = validateAndNormalizeMessage(body.message);
+    if (!messageResult.ok) {
+      return NextResponse.json({ error: messageResult.error }, { status: 400 });
+    }
+
+    const historyResult = validateAndNormalizeHistory(body.history);
+    if (!historyResult.ok) {
+      return NextResponse.json({ error: historyResult.error }, { status: 400 });
+    }
+
+    const contextResult = resolveTrustedAsanaContext(body.asanaContext, {
+      getAsanaById,
+      getAllAsanas,
+    });
+    if (!contextResult.ok) {
+      return NextResponse.json({ error: contextResult.error }, { status: 400 });
+    }
+
+    // Build trusted system prompt + informational context and enforce total token budget
+    let systemPrompt = loadSystemPrompt();
+    if (contextResult.contextBlock) {
+      systemPrompt += contextResult.contextBlock;
+    }
+
+    const budgetResult = fitMessagesWithinBudget({
+      systemPrompt,
+      history: historyResult.history,
+      userMessage: messageResult.message,
+    });
+
+    if (!budgetResult.ok) {
+      return NextResponse.json({ error: budgetResult.error }, { status: 400 });
+    }
+
+    const formattedMessages = budgetResult.messages;
+
+    // 3. Pre-Groq: ATOMIC RESERVATION (uniquely keyed for exactly-once settlement)
     const reservationResult = await reserveQuotaAtomic(uid);
 
     if (!reservationResult.admitted) {
@@ -138,70 +231,37 @@ export async function POST(request) {
           remainingPercentage: reservationResult.remainingPercentage,
           windowExpiresAt: reservationResult.windowExpiresAt,
           hasActiveWindow: reservationResult.hasActiveWindow,
-          isLowQuota: true
-        }
+          isLowQuota: true,
+        },
       }, { status: 429 });
     }
 
-    reservationAcquired = true;
+    reservationId = reservationResult.reservationId;
     isNewWindow = reservationResult.isNewWindow;
 
-    // Read AI Yoga Coach system prompt from file if available, or use the embedded default
-    let systemPrompt = DEFAULT_AI_YOGA_COACH_PROMPT;
-    
-    const promptPath = path.join(process.cwd(), 'prompts', 'yoga_coach_system_prompt.txt');
-    if (fs.existsSync(promptPath)) {
-      try {
-        systemPrompt = fs.readFileSync(promptPath, 'utf8');
-      } catch (err) {
-        console.error('Failed to read system prompt file:', err);
-      }
-    }
-
-    // Dynamically grasp whichever yoga asanas are currently available on the website
-    const supportedAsanasText = getWebsiteSupportedAsanasText();
-    if (systemPrompt.includes('{{SUPPORTED_ASANAS}}')) {
-      systemPrompt = systemPrompt.replace('{{SUPPORTED_ASANAS}}', supportedAsanasText);
-    }
-
-    // Inject active asana context if present (when opened during Watch or Practice mode)
-    if (asanaContext) {
-      systemPrompt += `\n\n## Active Asana Context\nThe user is currently practicing or viewing: ${asanaContext.name || 'Yoga'} (${asanaContext.sanskrit || ''}), Step ${asanaContext.currentStep || '1'} of ${asanaContext.totalSteps || '1'}: "${asanaContext.instruction || 'Breathe naturally'}".`;
-    }
-
-    // Format chat messages — cap user message to 400 chars and history to last 6 messages
-    // to strictly preserve budget safety within MAX_REQUEST_TOKEN_BUDGET
-    const sanitizedUserMessage = message.trim().slice(0, 400);
-
-    const formattedMessages = [
-      { role: 'system', content: systemPrompt },
-      ...history.slice(-6), // Keep last 6 messages to preserve context and token safety
-      { role: 'user', content: sanitizedUserMessage }
-    ];
-
-    // 3. Call Groq API completions with configured parameters for openai/gpt-oss-20b
+    // 4. Call Groq API completions with configured parameters for openai/gpt-oss-20b
     let groqResponse;
     try {
       groqResponse = await fetch('https://api.groq.com/openai/v1/chat/completions', {
         method: 'POST',
         headers: {
           'Authorization': `Bearer ${apiKey}`,
-          'Content-Type': 'application/json'
+          'Content-Type': 'application/json',
         },
         body: JSON.stringify({
           model,
           messages: formattedMessages,
           temperature: 0.15,
           top_p: 1,
-          max_completion_tokens: 400,
-          reasoning_effort: "low"
-        })
+          max_completion_tokens: MAX_COMPLETION_TOKENS,
+          reasoning_effort: 'low',
+        }),
       });
     } catch (networkErr) {
       console.error('Groq fetch network error:', networkErr);
-      if (reservationAcquired) {
-        await rollbackReservationAtomic(uid, isNewWindow);
-        reservationAcquired = false;
+      if (reservationId && !reservationSettled) {
+        await rollbackReservationAtomic(uid, reservationId, isNewWindow);
+        reservationSettled = true;
       }
       return NextResponse.json({ error: 'Inference service unavailable' }, { status: 502 });
     }
@@ -209,17 +269,20 @@ export async function POST(request) {
     if (!groqResponse.ok) {
       const errData = await groqResponse.json().catch(() => ({}));
       console.error('Groq API Error:', errData);
-      if (reservationAcquired) {
-        await rollbackReservationAtomic(uid, isNewWindow);
-        reservationAcquired = false;
+      if (reservationId && !reservationSettled) {
+        await rollbackReservationAtomic(uid, reservationId, isNewWindow);
+        reservationSettled = true;
       }
       return NextResponse.json({ error: 'Inference request failed' }, { status: 502 });
     }
 
+    // Groq succeeded — from this point on, this reservation MUST NOT be rolled back.
+    groqSucceeded = true;
+
     const data = await groqResponse.json();
     const reply = data.choices?.[0]?.message?.content || 'No reply generated.';
 
-    // 4. Token Accounting: read actual token usage from Groq response
+    // 5. Token Accounting: read actual token usage from Groq response
     let actualTokens = 0;
     if (data.usage) {
       if (typeof data.usage.total_tokens === 'number') {
@@ -235,20 +298,27 @@ export async function POST(request) {
       actualTokens = Math.ceil(totalChars / 3.5);
     }
 
-    // 5. Post-Groq: ATOMIC RECONCILIATION
-    // Clear reservationAcquired before reconciling so a transient Firestore error
-    // after Groq has already delivered tokens cannot trigger a refund rollback.
-    reservationAcquired = false;
+    // 6. Post-Groq: IDEMPOTENT RECONCILIATION with bounded retry
+    const reconcileResult = await reconcileWithRetry(uid, reservationId, actualTokens);
     let updatedQuota;
-    try {
-      updatedQuota = await reconcileQuotaAtomic(uid, actualTokens);
-    } catch (reconcileErr) {
-      console.error('[groq-chat] Quota reconciliation failed after Groq response:', reconcileErr);
+
+    if (reconcileResult.ok) {
+      reservationSettled = true;
+      updatedQuota = reconcileResult.quota;
+    } else {
+      console.error('[groq-chat] Quota reconciliation failed after retries:', {
+        uid,
+        reservationId,
+        actualTokens,
+        error: reconcileResult.error?.message,
+      });
+      // Attempt to record pending_reconciliation so the next quota transaction settles exact tokens
+      await markPendingReconciliationAtomic(uid, reservationId, actualTokens);
       updatedQuota = {
         remainingPercentage: reservationResult.remainingPercentage,
         windowExpiresAt: reservationResult.windowExpiresAt,
         hasActiveWindow: true,
-        isLowQuota: reservationResult.isLowQuota
+        isLowQuota: reservationResult.isLowQuota,
       };
     }
 
@@ -259,13 +329,14 @@ export async function POST(request) {
         remainingPercentage: updatedQuota.remainingPercentage,
         windowExpiresAt: updatedQuota.windowExpiresAt,
         hasActiveWindow: updatedQuota.hasActiveWindow,
-        isLowQuota: updatedQuota.isLowQuota
-      }
+        isLowQuota: updatedQuota.isLowQuota,
+      },
     });
   } catch (err) {
     console.error('API Server Error:', err);
-    if (uid && reservationAcquired) {
-      await rollbackReservationAtomic(uid, isNewWindow);
+    if (uid && reservationId && !groqSucceeded && !reservationSettled) {
+      await rollbackReservationAtomic(uid, reservationId, isNewWindow);
+      reservationSettled = true;
     }
     return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });
   }

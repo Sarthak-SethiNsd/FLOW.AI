@@ -249,6 +249,7 @@ export default function WatchClient({ asana }) {
           <Chatbot
             variant="workspace"
             asanaContext={{
+              id: asana.id,
               name: localizedAsana.name,
               sanskrit: localizedAsana.sanskrit,
               currentStep: stepIndex + 1,

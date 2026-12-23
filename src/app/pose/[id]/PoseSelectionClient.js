@@ -94,7 +94,7 @@ export default function PoseSelectionClient({ rawAsana }) {
         <div className="w-full md:w-[24rem] lg:w-[26rem] xl:w-[28rem] flex-shrink-0 border-t md:border-t-0 md:border-l border-border-dark overflow-hidden flex flex-col min-h-[420px] md:min-h-0 shadow-xl bg-panel">
           <Chatbot
             variant="workspace"
-            asanaContext={{ name: asana.name }}
+            asanaContext={{ id: asana.id, name: asana.name }}
           />
         </div>
 
