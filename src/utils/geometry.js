@@ -68,10 +68,61 @@ export function calculateDistance(p1, p2) {
  * @returns {number} Shoulder width distance
  */
 export function getShoulderWidth(landmarks) {
+  if (!Array.isArray(landmarks)) return 1.0;
   const leftShoulder = landmarks[11];
   const rightShoulder = landmarks[12];
-  if (!leftShoulder || !rightShoulder) return 1.0;
-  return calculateDistance(leftShoulder, rightShoulder);
+  if (
+    !leftShoulder ||
+    !rightShoulder ||
+    !Number.isFinite(leftShoulder.x) ||
+    !Number.isFinite(leftShoulder.y) ||
+    !Number.isFinite(rightShoulder.x) ||
+    !Number.isFinite(rightShoulder.y)
+  ) {
+    return 1.0;
+  }
+  const width = calculateDistance(leftShoulder, rightShoulder);
+  return Number.isFinite(width) && width > 0 ? width : 1.0;
+}
+
+export const KEYPOINT_MAP = {
+  nose: 0,
+  left_eye: 2,
+  right_eye: 5,
+  left_ear: 7,
+  right_ear: 8,
+  left_shoulder: 11,
+  right_shoulder: 12,
+  left_elbow: 13,
+  right_elbow: 14,
+  left_wrist: 15,
+  right_wrist: 16,
+  left_hip: 23,
+  right_hip: 24,
+  left_knee: 25,
+  right_knee: 26,
+  left_ankle: 27,
+  right_ankle: 28,
+};
+
+export function isLandmarkVisible(pt) {
+  if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y)) {
+    return false;
+  }
+  if (pt.visibility === undefined) {
+    return true;
+  }
+  return Number.isFinite(pt.visibility) && pt.visibility > 0.4;
+}
+
+const UNSUPPORTED_RULE = {
+  isValid: false,
+  isPartiallyValid: false,
+  message: 'Unsupported validation rule',
+};
+
+function isValidKeypointName(name) {
+  return typeof name === 'string' && Object.prototype.hasOwnProperty.call(KEYPOINT_MAP, name);
 }
 
 /**
@@ -81,32 +132,33 @@ export function getShoulderWidth(landmarks) {
  * @returns {Object} { isValid, isPartiallyValid, message }
  */
 export function validateRule(rule, landmarks) {
-  const keypointMap = {
-    nose: 0,
-    left_eye: 2,
-    right_eye: 5,
-    left_shoulder: 11,
-    right_shoulder: 12,
-    left_elbow: 13,
-    right_elbow: 14,
-    left_wrist: 15,
-    right_wrist: 16,
-    left_hip: 23,
-    right_hip: 24,
-    left_knee: 25,
-    right_knee: 26,
-    left_ankle: 27,
-    right_ankle: 28,
+  if (!rule || typeof rule !== 'object' || Array.isArray(rule) || !Array.isArray(landmarks)) {
+    return { isValid: false, isPartiallyValid: false, message: 'Body parts not fully visible' };
+  }
+
+  const getPt = (label) => {
+    if (!isValidKeypointName(label)) return undefined;
+    return landmarks[KEYPOINT_MAP[label]];
   };
 
-  const getPt = (label) => landmarks[keypointMap[label]];
-
   if (rule.type === 'angle') {
+    if (
+      !Array.isArray(rule.keypoints) ||
+      rule.keypoints.length !== 3 ||
+      !rule.keypoints.every(isValidKeypointName) ||
+      !Number.isFinite(rule.target_angle) ||
+      rule.target_angle < 0 ||
+      rule.target_angle > 180 ||
+      !Number.isFinite(rule.tolerance_deg) ||
+      rule.tolerance_deg < 0
+    ) {
+      return { ...UNSUPPORTED_RULE };
+    }
     const p1 = getPt(rule.keypoints[0]);
     const vertex = getPt(rule.keypoints[1]);
     const p2 = getPt(rule.keypoints[2]);
 
-    if (!p1 || !vertex || !p2) {
+    if (!isLandmarkVisible(p1) || !isLandmarkVisible(vertex) || !isLandmarkVisible(p2)) {
       return { isValid: false, isPartiallyValid: false, message: 'Body parts not fully visible' };
     }
 
@@ -118,49 +170,57 @@ export function validateRule(rule, landmarks) {
     if (diff <= tol) {
       return { isValid: true, isPartiallyValid: true, message: '' };
     }
-    
+
     // Partially valid: knee or elbow is bending in the correct direction but has limited flexibility (double tolerance allowed)
     if (diff <= tol * 2.2) {
-      return { 
-        isValid: false, 
-        isPartiallyValid: true, 
-        message: angle < target ? rule.fail_straight_msg : rule.fail_overbend_msg 
+      return {
+        isValid: false,
+        isPartiallyValid: true,
+        message: angle < target ? rule.fail_straight_msg : rule.fail_overbend_msg,
       };
     }
 
-    return { 
-      isValid: false, 
-      isPartiallyValid: false, 
-      message: angle < target ? rule.fail_straight_msg : rule.fail_overbend_msg 
+    return {
+      isValid: false,
+      isPartiallyValid: false,
+      message: angle < target ? rule.fail_straight_msg : rule.fail_overbend_msg,
     };
   }
 
   if (rule.type === 'height_compare') {
+    if (
+      rule.keypoints !== undefined ||
+      !isValidKeypointName(rule.source_keypoint) ||
+      !isValidKeypointName(rule.reference_keypoint) ||
+      (rule.relation !== 'above' && rule.relation !== 'below')
+    ) {
+      return { ...UNSUPPORTED_RULE };
+    }
     const src = getPt(rule.source_keypoint);
     const ref = getPt(rule.reference_keypoint);
 
-    if (!src || !ref) {
+    if (!isLandmarkVisible(src) || !isLandmarkVisible(ref)) {
       return { isValid: false, isPartiallyValid: false, message: 'Body parts not fully visible' };
     }
 
     // Remember: screen y-axis is inverted (0 is top, 1 is bottom)
     const isAbove = src.y < ref.y;
-    
+
     if (rule.relation === 'above') {
       if (isAbove) {
         return { isValid: true, isPartiallyValid: true, message: '' };
       }
-      
-      // Partially valid: close to the height boundary (within 15% shoulder width)
+
+      // Partially valid: close to the height boundary
       const shoulderWidth = getShoulderWidth(landmarks);
-      const closeMargin = Math.abs(src.y - ref.y) < (shoulderWidth * 0.4);
+      const closeMargin = Math.abs(src.y - ref.y) < shoulderWidth * 0.4;
       if (closeMargin) {
         return { isValid: false, isPartiallyValid: true, message: rule.fail_msg };
       }
-      
+
       return { isValid: false, isPartiallyValid: false, message: rule.fail_msg };
     }
-    
+
     if (rule.relation === 'below') {
       if (!isAbove) {
         return { isValid: true, isPartiallyValid: true, message: '' };
@@ -170,10 +230,20 @@ export function validateRule(rule, landmarks) {
   }
 
   if (rule.type === 'distance_compare') {
+    if (
+      !Array.isArray(rule.keypoints) ||
+      rule.keypoints.length !== 2 ||
+      !rule.keypoints.every(isValidKeypointName) ||
+      rule.relation !== 'close' ||
+      !Number.isFinite(rule.max_distance_factor) ||
+      rule.max_distance_factor <= 0
+    ) {
+      return { ...UNSUPPORTED_RULE };
+    }
     const p1 = getPt(rule.keypoints[0]);
     const p2 = getPt(rule.keypoints[1]);
 
-    if (!p1 || !p2) {
+    if (!isLandmarkVisible(p1) || !isLandmarkVisible(p2)) {
       return { isValid: false, isPartiallyValid: false, message: 'Body parts not fully visible' };
     }
 
@@ -181,19 +251,17 @@ export function validateRule(rule, landmarks) {
     const shoulderWidth = getShoulderWidth(landmarks);
     const maxAllowedDist = shoulderWidth * rule.max_distance_factor;
 
-    if (rule.relation === 'close') {
-      if (distance <= maxAllowedDist) {
-        return { isValid: true, isPartiallyValid: true, message: '' };
-      }
-      
-      // Partially valid: within 2.5x of the target close distance
-      if (distance <= maxAllowedDist * 2.5) {
-        return { isValid: false, isPartiallyValid: true, message: rule.fail_msg };
-      }
-      
-      return { isValid: false, isPartiallyValid: false, message: rule.fail_msg };
+    if (distance <= maxAllowedDist) {
+      return { isValid: true, isPartiallyValid: true, message: '' };
     }
+
+    // Partially valid: within 2.5x of the target close distance
+    if (distance <= maxAllowedDist * 2.5) {
+      return { isValid: false, isPartiallyValid: true, message: rule.fail_msg };
+    }
+
+    return { isValid: false, isPartiallyValid: false, message: rule.fail_msg };
   }
 
-  return { isValid: true, isPartiallyValid: true, message: '' };
+  return { ...UNSUPPORTED_RULE };
 }

@@ -20,7 +20,6 @@ import catCowFlow from '../../public/asanas/cat-cow-flow/config.json';
 import suryaNamaskar from '../../public/asanas/surya-namaskar/config.json';
 import trikonasana from '../../public/asanas/trikonasana/config.json';
 import utkatasana from '../../public/asanas/utkatasana/config.json';
-import virabhadrasanaII from '../../public/asanas/virabhadrasana-ii/config.json';
 import vrikshasana from '../../public/asanas/vrikshasana/config.json';
 import adhoMukhaSvanasana from '../../public/asanas/adho-mukha-svanasana/config.json';
 import savasana from '../../public/asanas/savasana/config.json';
@@ -40,7 +39,16 @@ import navasana from '../../public/asanas/navasana/config.json';
 import malasana from '../../public/asanas/malasana/config.json';
 import utkataKonasana from '../../public/asanas/utkata-konasana/config.json';
 
-/** All asanas in display order */
+/**
+ * Backward-compatibility aliases mapping legacy/duplicate IDs to their canonical ID.
+ * `virabhadrasana-2` is canonical (Intermediate, 6 steps, 5 validated rules);
+ * `virabhadrasana-ii` is preserved as an alias so existing URLs and references continue to work.
+ */
+export const ASANA_ALIASES = {
+  'virabhadrasana-ii': 'virabhadrasana-2',
+};
+
+/** All canonical asanas in display order (no duplicate pose names) */
 export const ALL_ASANAS = [
   tadasana,
   balasana,
@@ -57,7 +65,6 @@ export const ALL_ASANAS = [
   suryaNamaskar,
   utkatasana,
   trikonasana,
-  virabhadrasanaII,
   virabhadrasana1,
   kumbhakasana,
   dhanurasana,
@@ -71,12 +78,31 @@ export const ALL_ASANAS = [
 ];
 
 /**
- * Look up a single asana by its id field (matches the folder name).
+ * Resolves a legacy alias ID to its canonical asana ID.
+ * @param {string} id
+ * @returns {string}
+ */
+export function resolveCanonicalAsanaId(id) {
+  if (typeof id !== 'string') return id;
+  return ASANA_ALIASES[id] ?? id;
+}
+
+/**
+ * Returns all canonical asana IDs plus compatibility alias IDs (for static route params).
+ * @returns {string[]}
+ */
+export function getAllAsanaIdsIncludingAliases() {
+  return [...ALL_ASANAS.map((a) => a.id), ...Object.keys(ASANA_ALIASES)];
+}
+
+/**
+ * Look up a single asana by its canonical ID or compatibility alias.
  * @param {string} id
  * @returns {object|null}
  */
 export function getAsanaById(id) {
-  return ALL_ASANAS.find((a) => a.id === id) ?? null;
+  const canonicalId = resolveCanonicalAsanaId(id);
+  return ALL_ASANAS.find((a) => a.id === canonicalId) ?? null;
 }
 
 /**

@@ -7,6 +7,11 @@ import Header from '@/components/Header';
 import Chatbot from '@/components/Chatbot';
 import YogaSVG, { ASANA_GUIDE_DATA } from '@/components/YogaSVG';
 import { validateRule } from '@/utils/geometry';
+import {
+  evaluateStepValidation,
+  shouldAdvanceHoldTimer,
+  getInitialPoseState,
+} from '@/utils/poseValidation';
 import { Play, Pause, RotateCcw, ChevronRight, ArrowLeft, Volume2, ShieldAlert, CheckCircle, Activity, Square } from 'lucide-react';
 import { useLanguage } from '@/context/LanguageContext';
 
@@ -130,7 +135,7 @@ export default function PracticeClient({ asana }) {
     if (!step) return;
 
     setHoldTime(step.duration || 10);
-    setPoseState('incorrect');
+    setPoseState(getInitialPoseState(step));
     setActiveError('');
     lastSpokenErrorRef.current = '';
 
@@ -291,33 +296,17 @@ export default function PracticeClient({ asana }) {
 
     // --- Active Pose Validation ---
     const step = currentStepRef.current;
-    const validationResults = (step.validation || []).map(rule => ({
-      ruleId: rule.id,
-      ...validateRule(rule, landmarks)
-    }));
-
-    const allValid = validationResults.every(r => r.isValid);
-    const anyPartiallyValid = validationResults.some(r => r.isPartiallyValid);
-
-    let activeState = 'incorrect';
-    let errorMessage = '';
-
-    if (allValid) {
-      activeState = 'correct';
-    } else if (anyPartiallyValid) {
-      activeState = 'partially-correct';
-      const failPart = validationResults.find(r => !r.isValid && r.isPartiallyValid);
-      errorMessage = failPart ? failPart.message : '';
-    } else {
-      activeState = 'incorrect';
-      const failFull = validationResults.find(r => !r.isValid && !r.isPartiallyValid);
-      errorMessage = failFull ? failFull.message : '';
-    }
+    const { poseState: activeState, activeError: errorMessage } = evaluateStepValidation(
+      step,
+      landmarks,
+      validateRule
+    );
 
     setPoseState(activeState);
     setActiveError(errorMessage);
 
     // Speak correction ONCE when a NEW error appears; speak success ONCE when corrected
+    // Never speak "postureCorrected" for unvalidated/guided-timer steps.
     if ((activeState === 'incorrect' || activeState === 'partially-correct') && errorMessage) {
       if (lastSpokenErrorRef.current !== errorMessage) {
         lastSpokenErrorRef.current = errorMessage;
@@ -330,8 +319,15 @@ export default function PracticeClient({ asana }) {
       }
     }
 
-    // Draw Skeleton with appropriate color
-    const color = activeState === 'correct' ? '#2ea44f' : activeState === 'partially-correct' ? '#eab308' : '#ef4444';
+    // Draw Skeleton with appropriate color (neutral sky blue when step has no validation rules)
+    const color =
+      activeState === 'correct'
+        ? '#2ea44f'
+        : activeState === 'unvalidated'
+          ? '#38bdf8'
+          : activeState === 'partially-correct'
+            ? '#eab308'
+            : '#ef4444';
     drawSkeleton(ctx, landmarks, color);
   };
 
@@ -376,7 +372,7 @@ export default function PracticeClient({ asana }) {
   useEffect(() => {
     if (!isCalibrated || isPaused || isCompleted) return;
 
-    if (poseState === 'correct') {
+    if (shouldAdvanceHoldTimer({ isCalibrated, isPaused, isCompleted, poseState })) {
       if (!holdTimerRef.current) {
         holdTimerRef.current = setInterval(() => {
           setHoldTime((prev) => {
@@ -427,7 +423,7 @@ export default function PracticeClient({ asana }) {
   // Manual Controls
   const handleRestart = () => {
     setHoldTime(currentStep.duration || 10);
-    setPoseState('incorrect');
+    setPoseState(getInitialPoseState(currentStep));
     setActiveError('');
     lastSpokenErrorRef.current = '';
     setIsCompleted(false);
@@ -562,8 +558,8 @@ export default function PracticeClient({ asana }) {
             {/* Caption overlay */}
             <div className="absolute bottom-20 left-1/2 transform -translate-x-1/2 z-20 w-3/4 max-w-xl bg-black/75 backdrop-blur-md px-5 py-2.5 rounded-xl border border-border-dark flex items-center justify-center space-x-3 text-center shadow-xl">
               <span className="relative flex h-2 w-2 flex-shrink-0">
-                <span className={`animate-ping absolute inline-flex h-full w-full rounded-full ${poseState === 'correct' ? 'bg-flow-green' : 'bg-yellow-500'} opacity-75`}></span>
-                <span className={`relative inline-flex rounded-full h-2 w-2 ${poseState === 'correct' ? 'bg-flow-green' : 'bg-yellow-500'}`}></span>
+                <span className={`animate-ping absolute inline-flex h-full w-full rounded-full ${poseState === 'correct' ? 'bg-flow-green' : poseState === 'unvalidated' ? 'bg-sky-400' : 'bg-yellow-500'} opacity-75`}></span>
+                <span className={`relative inline-flex rounded-full h-2 w-2 ${poseState === 'correct' ? 'bg-flow-green' : poseState === 'unvalidated' ? 'bg-sky-400' : 'bg-yellow-500'}`}></span>
               </span>
               <p className="leading-relaxed font-sans text-xs text-white">&quot;{captionText}&quot;</p>
             </div>
@@ -575,7 +571,7 @@ export default function PracticeClient({ asana }) {
               </p>
               <div className="w-full bg-gray-800/80 h-2 rounded-full overflow-hidden mb-2 border border-gray-700 backdrop-blur-sm">
                 <div
-                  className={`h-full rounded-full transition-all duration-300 ${poseState === 'correct' ? 'bg-gradient-to-r from-flow-green to-emerald-400 shadow-[0_0_12px_#2ea44f]' : 'bg-yellow-500'}`}
+                  className={`h-full rounded-full transition-all duration-300 ${poseState === 'correct' ? 'bg-gradient-to-r from-flow-green to-emerald-400 shadow-[0_0_12px_#2ea44f]' : poseState === 'unvalidated' ? 'bg-sky-400' : 'bg-yellow-500'}`}
                   style={{ width: `${(holdTime / (currentStep.duration || 10)) * 100}%` }}
                 ></div>
               </div>
@@ -669,6 +665,14 @@ export default function PracticeClient({ asana }) {
                   <div>
                     <span className="font-bold block mb-0.5 uppercase tracking-wider text-[10px]">Posture Correction Needed</span>
                     <span>{activeError}</span>
+                  </div>
+                </div>
+              ) : poseState === 'unvalidated' ? (
+                <div className="p-3 bg-sky-500/10 border border-sky-500/30 rounded-lg text-xs text-sky-300 flex items-start space-x-2.5">
+                  <Activity className="w-4 h-4 flex-shrink-0 mt-0.5 text-sky-400" />
+                  <div>
+                    <span className="font-bold block mb-0.5 uppercase tracking-wider text-[10px]">Guided Timer</span>
+                    <span>Follow the step instruction while the timer runs. Automatic posture validation is not enabled for this step.</span>
                   </div>
                 </div>
               ) : (

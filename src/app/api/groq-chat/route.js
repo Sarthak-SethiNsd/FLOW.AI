@@ -83,15 +83,31 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function countValidatedSteps(asana) {
+  if (!Array.isArray(asana?.steps)) return 0;
+  return asana.steps.reduce(
+    (sum, s) => sum + (Array.isArray(s?.validation) && s.validation.length > 0 ? 1 : 0),
+    0
+  );
+}
+
 function getWebsiteSupportedAsanasText() {
   try {
     const allAsanas = getAllAsanas();
-    const seen = new Set();
-    const groups = { Beginner: [], Intermediate: [], Advanced: [] };
+    const byName = new Map();
 
     for (const a of allAsanas) {
-      if (!a?.name || seen.has(a.name)) continue;
-      seen.add(a.name);
+      if (!a?.name) continue;
+      const key = a.name.trim().toLowerCase();
+      const existing = byName.get(key);
+      // Prefer the entry with more validated steps if duplicate names ever appear
+      if (!existing || countValidatedSteps(a) > countValidatedSteps(existing)) {
+        byName.set(key, a);
+      }
+    }
+
+    const groups = { Beginner: [], Intermediate: [], Advanced: [] };
+    for (const a of byName.values()) {
       const diff = a.difficulty || 'Beginner';
       if (!groups[diff]) groups[diff] = [];
       groups[diff].push(a.name);
