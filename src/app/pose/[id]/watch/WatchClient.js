@@ -7,8 +7,10 @@ import Chatbot from '@/components/Chatbot';
 import YogaSVG, { ASANA_GUIDE_DATA, JOINT_KEYS } from '@/components/YogaSVG';
 import { ArrowLeft, Square, Play, RotateCcw, ChevronLeft, ChevronRight, Volume2 } from 'lucide-react';
 import { useLanguage } from '@/context/LanguageContext';
+import { createCountdownTimerController } from '@/utils/mediaLifecycle';
 
 const ANIM_DURATION = 900; // ms for step transition
+const ALT_VIEW_DURATION_MS = 2500;
 
 // Easing function for smooth keyframe interpolation
 const easeInOut = (t) => (t < 0.5 ? 2 * t * t : -1 + (4 - 2 * t) * t);
@@ -29,16 +31,40 @@ export default function WatchClient({ asana }) {
   const [showAltView, setShowAltView] = useState(false);
 
   // Animation refs
+  const isMountedRef = useRef(true);
   const rafRef = useRef(null);
   const fromCoordsRef = useRef(data && data.steps ? data.steps[0] : null);
   const toCoordsRef = useRef(data && data.steps ? data.steps[0] : null);
   const animStartRef = useRef(null);
 
-  // Visual alt-view timer refs
-  const altTimerRef = useRef(null);
-  const visualRemainingRef = useRef(2500);
-  const visualTimerStartRef = useRef(null);
-  const [visualCountdown, setVisualCountdown] = useState(2.5);
+  // Visual alt-view timer controller (guarantees single active interval & timeout)
+  const timerControllerRef = useRef(null);
+  const [, setVisualCountdown] = useState(ALT_VIEW_DURATION_MS / 1000);
+
+  const getTimerController = useCallback(() => {
+    if (!timerControllerRef.current) {
+      timerControllerRef.current = createCountdownTimerController();
+    }
+    return timerControllerRef.current;
+  }, []);
+
+  // Track mount status and ensure full cleanup on unmount
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (timerControllerRef.current) {
+        timerControllerRef.current.clear();
+      }
+      if (rafRef.current) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      if (typeof window !== 'undefined' && window.speechSynthesis) {
+        window.speechSynthesis.cancel();
+      }
+    };
+  }, []);
 
   // Interpolation logic
   const startInterpolation = useCallback((fromStep, toStep) => {
@@ -49,6 +75,7 @@ export default function WatchClient({ asana }) {
     animStartRef.current = performance.now();
 
     function tick(now) {
+      if (!isMountedRef.current) return;
       const elapsed = now - animStartRef.current;
       const rawT = Math.min(elapsed / ANIM_DURATION, 1);
       const t = easeInOut(rawT);
@@ -68,6 +95,7 @@ export default function WatchClient({ asana }) {
       if (rawT < 1) {
         rafRef.current = requestAnimationFrame(tick);
       } else {
+        rafRef.current = null;
         fromCoordsRef.current = toStep;
       }
     }
@@ -78,16 +106,18 @@ export default function WatchClient({ asana }) {
   const playFromBeginning = useCallback((text) => {
     if (typeof window === 'undefined' || !window.speechSynthesis) return;
     window.speechSynthesis.cancel();
-    setAudioState('playing');
     const utt = new SpeechSynthesisUtterance(text);
-    if (language === 'hi') {
-      utt.lang = 'hi-IN';
-    } else {
-      utt.lang = 'en-US';
-    }
+    utt.lang = language === 'hi' ? 'hi-IN' : 'en-US';
     utt.rate = 0.85;
-    utt.onend = () => setAudioState('completed');
-    utt.onerror = () => setAudioState('completed');
+    utt.onstart = () => {
+      if (isMountedRef.current) setAudioState('playing');
+    };
+    utt.onend = () => {
+      if (isMountedRef.current) setAudioState('completed');
+    };
+    utt.onerror = () => {
+      if (isMountedRef.current) setAudioState('completed');
+    };
     window.speechSynthesis.speak(utt);
   }, [language]);
 
@@ -104,53 +134,48 @@ export default function WatchClient({ asana }) {
         window.speechSynthesis.resume();
         setAudioState('playing');
       } else {
+        setAudioState('playing');
         playFromBeginning(steps[stepIndex].voice_prompt);
       }
     }
   };
 
   const handleReplayAudio = () => {
+    setAudioState('playing');
     playFromBeginning(steps[stepIndex].voice_prompt);
   };
 
   // Alt-view Timer logic
-  const startAltTimer = useCallback((ms) => {
-    if (altTimerRef.current) clearTimeout(altTimerRef.current);
-    visualTimerStartRef.current = performance.now();
-    visualRemainingRef.current = ms;
-    setVisualCountdown(ms / 1000);
-
-    const interval = setInterval(() => {
-      if (visualTimerStartRef.current) {
-        const elapsed = performance.now() - visualTimerStartRef.current;
-        const rem = Math.max(0, visualRemainingRef.current - elapsed);
-        setVisualCountdown(rem / 1000);
-        if (rem <= 0) clearInterval(interval);
-      }
-    }, 100);
-
-    altTimerRef.current = setTimeout(() => {
-      clearInterval(interval);
-      setShowAltView(true);
-      setVisualState('completed');
-      setVisualCountdown(0);
-    }, ms);
-  }, []);
+  const startAltTimer = useCallback((ms, emitInitial = true) => {
+    const controller = getTimerController();
+    controller.start(ms, {
+      emitInitial,
+      onTick: (sec) => {
+        if (isMountedRef.current) {
+          setVisualCountdown(sec);
+        }
+      },
+      onComplete: () => {
+        if (isMountedRef.current) {
+          setShowAltView(true);
+          setVisualState('completed');
+        }
+      },
+    });
+  }, [getTimerController]);
 
   const handleStopVisual = () => {
-    if (altTimerRef.current) clearTimeout(altTimerRef.current);
-    if (visualTimerStartRef.current) {
-      const elapsed = performance.now() - visualTimerStartRef.current;
-      visualRemainingRef.current = Math.max(0, visualRemainingRef.current - elapsed);
-    }
+    getTimerController().pause();
     setVisualState('paused');
   };
 
   const handleContinueVisual = () => {
-    if (visualState === 'paused' && visualRemainingRef.current > 0) {
+    const remaining = getTimerController().getRemainingMs();
+    if (visualState === 'paused' && remaining > 0) {
       setVisualState('playing');
-      startAltTimer(visualRemainingRef.current);
+      startAltTimer(remaining, true);
     } else {
+      getTimerController().clear();
       setShowAltView(true);
       setVisualState('completed');
     }
@@ -159,41 +184,45 @@ export default function WatchClient({ asana }) {
   const handleReplayVisual = () => {
     setShowAltView(false);
     setVisualState('playing');
-    visualRemainingRef.current = 2500;
-    startAltTimer(2500);
+    startAltTimer(ALT_VIEW_DURATION_MS, true);
   };
 
-  // Step change effect
+  // Step change effect: synchronizes external systems (animation, TTS, alt-view timer)
   useEffect(() => {
     const toStep = data && data.steps ? data.steps[stepIndex] : null;
     if (!toStep) return;
 
     startInterpolation(fromCoordsRef.current || toStep, toStep);
-
-    setAudioState('playing');
     playFromBeginning(steps[stepIndex].voice_prompt);
-
-    setShowAltView(false);
-    setVisualState('playing');
-    visualRemainingRef.current = 2500;
-    startAltTimer(2500);
+    startAltTimer(ALT_VIEW_DURATION_MS, false);
 
     return () => {
       if (typeof window !== 'undefined' && window.speechSynthesis) {
         window.speechSynthesis.cancel();
       }
-      if (altTimerRef.current) clearTimeout(altTimerRef.current);
-      if (rafRef.current) cancelAnimationFrame(rafRef.current);
+      if (timerControllerRef.current) {
+        timerControllerRef.current.clear();
+      }
+      if (rafRef.current) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stepIndex, language]);
 
-  const goNext = () => {
-    if (stepIndex < steps.length - 1) setStepIndex((p) => p + 1);
+  const selectStep = (nextIndex) => {
+    if (nextIndex === stepIndex || nextIndex < 0 || nextIndex >= steps.length) return;
+    getTimerController().clear();
+    setShowAltView(false);
+    setVisualState('playing');
+    setVisualCountdown(ALT_VIEW_DURATION_MS / 1000);
+    setAudioState('playing');
+    setStepIndex(nextIndex);
   };
-  const goPrev = () => {
-    if (stepIndex > 0) setStepIndex((p) => p - 1);
-  };
+
+  const goNext = () => selectStep(stepIndex + 1);
+  const goPrev = () => selectStep(stepIndex - 1);
 
   const currentStep = steps[stepIndex];
 
@@ -378,7 +407,7 @@ export default function WatchClient({ asana }) {
                 {steps.map((_, idx) => (
                   <React.Fragment key={idx}>
                     <button
-                      onClick={() => setStepIndex(idx)}
+                      onClick={() => selectStep(idx)}
                       className="flex flex-col items-center flex-1 focus:outline-none group"
                     >
                       <div

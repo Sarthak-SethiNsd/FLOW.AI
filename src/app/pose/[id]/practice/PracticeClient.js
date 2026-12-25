@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import Header from '@/components/Header';
@@ -12,23 +12,125 @@ import {
   shouldAdvanceHoldTimer,
   getInitialPoseState,
 } from '@/utils/poseValidation';
+import {
+  classifyCameraError,
+  classifyMediaPipeError,
+  stopMediaStream,
+  safeStopCamera,
+  safeClosePose,
+  createMediaSessionGuard,
+} from '@/utils/mediaLifecycle';
 import { Play, Pause, RotateCcw, ChevronRight, ArrowLeft, Volume2, ShieldAlert, CheckCircle, Activity, Square } from 'lucide-react';
 import { useLanguage } from '@/context/LanguageContext';
+
+const MEDIAPIPE_POSE_SCRIPT_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/pose/pose.js';
+const MEDIAPIPE_CAMERA_SCRIPT_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js';
+const MAX_CONSECUTIVE_DETECTION_ERRORS = 5;
+
+const scriptLoadPromises = new Map();
+
+function loadExternalScript(src) {
+  if (typeof document === 'undefined') {
+    return Promise.reject(new Error('Document unavailable'));
+  }
+
+  const existingPromise = scriptLoadPromises.get(src);
+  if (existingPromise) {
+    return existingPromise;
+  }
+
+  const existingScript = document.querySelector(`script[src="${src}"]`);
+  if (existingScript && existingScript.dataset.loaded === 'true') {
+    return Promise.resolve();
+  }
+
+  const promise = new Promise((resolve, reject) => {
+    const script = existingScript || document.createElement('script');
+    const handleLoad = () => {
+      script.dataset.loaded = 'true';
+      cleanup();
+      resolve();
+    };
+    const handleError = () => {
+      cleanup();
+      scriptLoadPromises.delete(src);
+      if (!existingScript && script.parentNode) {
+        script.parentNode.removeChild(script);
+      }
+      reject(new Error('Failed to load script'));
+    };
+    const cleanup = () => {
+      script.removeEventListener('load', handleLoad);
+      script.removeEventListener('error', handleError);
+    };
+
+    script.addEventListener('load', handleLoad);
+    script.addEventListener('error', handleError);
+
+    if (!existingScript) {
+      script.src = src;
+      script.crossOrigin = 'anonymous';
+      document.head.appendChild(script);
+    }
+  });
+
+  scriptLoadPromises.set(src, promise);
+  return promise;
+}
+
+// Pure canvas skeleton drawing helper
+function drawSkeleton(ctx, landmarks, color) {
+  const connections = [
+    [11, 12], [11, 13], [13, 15],
+    [12, 14], [14, 16],
+    [11, 23], [12, 24], [23, 24],
+    [23, 25], [25, 27],
+    [24, 26], [26, 28]
+  ];
+
+  ctx.lineWidth = 4;
+  ctx.strokeStyle = color;
+  ctx.fillStyle = color;
+
+  connections.forEach(([i, j]) => {
+    const p1 = landmarks[i];
+    const p2 = landmarks[j];
+    if (p1 && p2 && p1.visibility > 0.4 && p2.visibility > 0.4) {
+      ctx.beginPath();
+      ctx.moveTo(p1.x * ctx.canvas.width, p1.y * ctx.canvas.height);
+      ctx.lineTo(p2.x * ctx.canvas.width, p2.y * ctx.canvas.height);
+      ctx.stroke();
+    }
+  });
+
+  [11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28].forEach((i) => {
+    const p = landmarks[i];
+    if (p && p.visibility > 0.4) {
+      ctx.beginPath();
+      ctx.arc(p.x * ctx.canvas.width, p.y * ctx.canvas.height, 6, 0, 2 * Math.PI);
+      ctx.fill();
+    }
+  });
+}
 
 export default function PracticeClient({ asana }) {
   const router = useRouter();
   const { language, t, getLocalizedAsana } = useLanguage();
   const localizedAsana = getLocalizedAsana(asana);
 
+  const steps = localizedAsana.steps;
+  const initialStep = steps[0];
+
   const [currentStepIndex, setCurrentStepIndex] = useState(0);
   const [isCalibrated, setIsCalibrated] = useState(false);
   const [calibrationProgress, setCalibrationProgress] = useState(0);
 
   // Posture & Practice States
-  const [poseState, setPoseState] = useState('incorrect');
-  const [holdTime, setHoldTime] = useState(10);
+  const [poseState, setPoseState] = useState(() => getInitialPoseState(initialStep));
+  const [holdTime, setHoldTime] = useState(() => initialStep?.duration || 10);
   const [activeError, setActiveError] = useState('');
-  const [cameraState, setCameraState] = useState('loading');
+  const [cameraState, setCameraState] = useState('loading'); // 'loading' | 'active' | 'error'
+  const [cameraError, setCameraError] = useState(null); // { code, message, retryable } | null
   const [cameraConnected, setCameraConnected] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
@@ -39,65 +141,444 @@ export default function PracticeClient({ asana }) {
   const [visualState, setVisualState] = useState('playing');
   const [showAltView, setShowAltView] = useState(false);
 
-  const steps = localizedAsana.steps;
   const currentStep = steps[currentStepIndex];
 
-  // Refs
+  // Lifecycle & Media Refs
+  const isMountedRef = useRef(true);
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
   const poseInstanceRef = useRef(null);
   const cameraInstanceRef = useRef(null);
+  const mediaStreamRef = useRef(null);
+  const sessionGuardRef = useRef(null);
+  const isSendingFrameRef = useRef(false);
+  const consecutiveDetectionErrorsRef = useRef(0);
   const holdTimerRef = useRef(null);
+  const holdTimeRef = useRef(initialStep?.duration || 10);
   const lastSpokenErrorRef = useRef('');
 
-  // Refs that track latest state values — accessible inside closures without staleness
+  // Deduplication refs to prevent redundant React state updates on every camera frame
+  const lastCalibrationProgressRef = useRef(0);
+  const lastPoseStateRef = useRef(getInitialPoseState(initialStep));
+  const lastActiveErrorRef = useRef('');
+
+  // Refs that track latest state/callbacks — accessible inside closures without staleness
   const isMutedRef = useRef(isMuted);
   const isPausedRef = useRef(isPaused);
   const isCalibratedRef = useRef(isCalibrated);
   const isSpeakingRef = useRef(false);
   const currentStepRef = useRef(currentStep);
+  const currentStepIndexRef = useRef(currentStepIndex);
+  const stepsRef = useRef(steps);
+  const tRef = useRef(t);
+  const handleStepCompleteRef = useRef(() => {});
+
+  const getSessionGuard = useCallback(() => {
+    if (!sessionGuardRef.current) {
+      sessionGuardRef.current = createMediaSessionGuard();
+    }
+    return sessionGuardRef.current;
+  }, []);
 
   useEffect(() => { isMutedRef.current = isMuted; }, [isMuted]);
   useEffect(() => { isPausedRef.current = isPaused; }, [isPaused]);
   useEffect(() => { isCalibratedRef.current = isCalibrated; }, [isCalibrated]);
   useEffect(() => { currentStepRef.current = currentStep; }, [currentStep]);
+  useEffect(() => { currentStepIndexRef.current = currentStepIndex; }, [currentStepIndex]);
+  useEffect(() => { stepsRef.current = steps; }, [steps]);
+  useEffect(() => { tRef.current = t; }, [t]);
 
   /**
    * Core speech function.
    * force=true  → cancel current speech and start immediately (for step instructions, user replay).
    * force=false → only speak if nothing is currently playing (for posture corrections).
    */
-  const speakText = (text, force = false) => {
-    if (isMutedRef.current || typeof window === 'undefined' || !window.speechSynthesis) return;
+  const speakText = useCallback((text, force = false) => {
+    if (!text || isMutedRef.current || typeof window === 'undefined' || !window.speechSynthesis) return;
 
-    // If already speaking and not forced, skip — let current speech finish
     if (!force && isSpeakingRef.current) return;
 
-    // If forced or idle, cancel whatever is playing and start new utterance
     if (force) {
       window.speechSynthesis.cancel();
     }
 
-    isSpeakingRef.current = true;
-    setAudioState('playing');
-
     const utt = new SpeechSynthesisUtterance(text);
-    if (language === 'hi') {
-      utt.lang = 'hi-IN';
-    } else {
-      utt.lang = 'en-US';
-    }
+    utt.lang = language === 'hi' ? 'hi-IN' : 'en-US';
     utt.rate = 0.85;
+    utt.onstart = () => {
+      isSpeakingRef.current = true;
+      if (isMountedRef.current) setAudioState('playing');
+    };
     utt.onend = () => {
       isSpeakingRef.current = false;
-      setAudioState('completed');
+      if (isMountedRef.current) setAudioState('completed');
     };
     utt.onerror = () => {
       isSpeakingRef.current = false;
-      setAudioState('completed');
+      if (isMountedRef.current) setAudioState('completed');
     };
+    isSpeakingRef.current = true;
     window.speechSynthesis.speak(utt);
-  };
+  }, [language]);
+
+  // Clear hold timer helper
+  const clearHoldTimer = useCallback(() => {
+    if (holdTimerRef.current) {
+      clearInterval(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+  }, []);
+
+  // Reset state and deduplication refs for a given step
+  const resetStepState = useCallback((step) => {
+    clearHoldTimer();
+    if (!step) return;
+    const duration = step.duration || 10;
+    const initialPose = getInitialPoseState(step);
+    holdTimeRef.current = duration;
+    lastPoseStateRef.current = initialPose;
+    lastActiveErrorRef.current = '';
+    lastSpokenErrorRef.current = '';
+    setHoldTime(duration);
+    setPoseState(initialPose);
+    setActiveError('');
+  }, [clearHoldTimer]);
+
+  // Release all camera, stream, canvas, and MediaPipe Pose resources
+  const cleanupMediaResources = useCallback(({ updateState = false } = {}) => {
+    getSessionGuard().invalidate();
+    isSendingFrameRef.current = false;
+    consecutiveDetectionErrorsRef.current = 0;
+
+    if (cameraInstanceRef.current) {
+      safeStopCamera(cameraInstanceRef.current);
+      cameraInstanceRef.current = null;
+    }
+
+    if (mediaStreamRef.current) {
+      stopMediaStream(mediaStreamRef.current);
+      mediaStreamRef.current = null;
+    }
+
+    if (videoRef.current) {
+      const attachedStream = videoRef.current.srcObject;
+      if (attachedStream) {
+        stopMediaStream(attachedStream);
+        videoRef.current.srcObject = null;
+      }
+    }
+
+    if (poseInstanceRef.current) {
+      safeClosePose(poseInstanceRef.current);
+      poseInstanceRef.current = null;
+    }
+
+    if (canvasRef.current) {
+      const ctx = canvasRef.current.getContext('2d');
+      if (ctx) {
+        ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
+      }
+    }
+
+    if (updateState && isMountedRef.current) {
+      setCameraConnected(false);
+    }
+  }, [getSessionGuard]);
+
+  // MediaPipe pose results handler (guarded against stale sessions / unmount)
+  const onPoseResults = useCallback((results, sessionGen, poseInstance) => {
+    if (
+      !isMountedRef.current ||
+      !getSessionGuard().isCurrent(sessionGen) ||
+      poseInstanceRef.current !== poseInstance
+    ) {
+      return;
+    }
+
+    if (!results?.poseLandmarks || !canvasRef.current) return;
+
+    const canvas = canvasRef.current;
+    if (canvas.clientWidth && canvas.clientHeight &&
+        (canvas.width !== canvas.clientWidth || canvas.height !== canvas.clientHeight)) {
+      canvas.width = canvas.clientWidth;
+      canvas.height = canvas.clientHeight;
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    const landmarks = results.poseLandmarks;
+
+    // If paused, just draw a dim skeleton and exit
+    if (isPausedRef.current) {
+      drawSkeleton(ctx, landmarks, '#6b7280');
+      return;
+    }
+
+    // --- Calibration Phase ---
+    const keyJoints = [11, 12, 23, 24, 25, 26, 27, 28];
+    const visibleCount = keyJoints.reduce((acc, idx) =>
+      landmarks[idx] && landmarks[idx].visibility > 0.5 ? acc + 1 : acc, 0);
+    const calibrationRatio = visibleCount / keyJoints.length;
+    const nextProgress = Math.floor(calibrationRatio * 100);
+    if (lastCalibrationProgressRef.current !== nextProgress) {
+      lastCalibrationProgressRef.current = nextProgress;
+      setCalibrationProgress(nextProgress);
+    }
+
+    if (!isCalibratedRef.current) {
+      drawSkeleton(ctx, landmarks, '#ef4444');
+      if (calibrationRatio >= 0.9) {
+        isCalibratedRef.current = true;
+        setIsCalibrated(true);
+        if (lastActiveErrorRef.current !== '') {
+          lastActiveErrorRef.current = '';
+          setActiveError('');
+        }
+        speakText(tRef.current('calibSuccess'), true);
+      } else {
+        const calibErr = tRef.current('calibStepBack');
+        if (lastActiveErrorRef.current !== calibErr) {
+          lastActiveErrorRef.current = calibErr;
+          setActiveError(calibErr);
+        }
+        if (lastSpokenErrorRef.current !== calibErr) {
+          lastSpokenErrorRef.current = calibErr;
+          speakText(calibErr, false);
+        }
+      }
+      return;
+    }
+
+    // --- Active Pose Validation ---
+    const step = currentStepRef.current;
+    const { poseState: activeState, activeError: errorMessage } = evaluateStepValidation(
+      step,
+      landmarks,
+      validateRule
+    );
+
+    if (lastPoseStateRef.current !== activeState) {
+      lastPoseStateRef.current = activeState;
+      setPoseState(activeState);
+    }
+    if (lastActiveErrorRef.current !== errorMessage) {
+      lastActiveErrorRef.current = errorMessage;
+      setActiveError(errorMessage);
+    }
+
+    // Speak correction ONCE when a NEW error appears; speak success ONCE when corrected
+    // Never speak "postureCorrected" for unvalidated/guided-timer steps.
+    if ((activeState === 'incorrect' || activeState === 'partially-correct') && errorMessage) {
+      if (lastSpokenErrorRef.current !== errorMessage) {
+        lastSpokenErrorRef.current = errorMessage;
+        speakText(errorMessage, false);
+      }
+    } else if (activeState === 'correct') {
+      if (lastSpokenErrorRef.current !== 'correct') {
+        lastSpokenErrorRef.current = 'correct';
+        speakText(tRef.current('postureCorrected'), false);
+      }
+    }
+
+    // Draw Skeleton with appropriate color (neutral sky blue when step has no validation rules)
+    const color =
+      activeState === 'correct'
+        ? '#2ea44f'
+        : activeState === 'unvalidated'
+          ? '#38bdf8'
+          : activeState === 'partially-correct'
+            ? '#eab308'
+            : '#ef4444';
+    drawSkeleton(ctx, landmarks, color);
+  }, [getSessionGuard, speakText]);
+
+  // Initialize (or safely reinitialize) MediaPipe Pose and Camera
+  const initMediaPipe = useCallback(async () => {
+    // Always release any existing Pose, Camera, and MediaStream before starting a new session
+    cleanupMediaResources({ updateState: false });
+    const sessionGen = getSessionGuard().next();
+
+    if (isMountedRef.current) {
+      setCameraState('loading');
+      setCameraError(null);
+      setCameraConnected(false);
+    }
+
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.getUserMedia !== 'function'
+    ) {
+      if (isMountedRef.current && getSessionGuard().isCurrent(sessionGen)) {
+        setCameraError(classifyMediaPipeError('unsupported'));
+        setCameraState('error');
+        setCameraConnected(false);
+      }
+      return;
+    }
+
+    try {
+      if (!window.Pose) {
+        await loadExternalScript(MEDIAPIPE_POSE_SCRIPT_URL);
+      }
+      if (!window.Camera) {
+        await loadExternalScript(MEDIAPIPE_CAMERA_SCRIPT_URL);
+      }
+    } catch {
+      if (isMountedRef.current && getSessionGuard().isCurrent(sessionGen)) {
+        setCameraError(classifyMediaPipeError('script_load'));
+        setCameraState('error');
+        setCameraConnected(false);
+      }
+      return;
+    }
+
+    if (!isMountedRef.current || !getSessionGuard().isCurrent(sessionGen)) {
+      return;
+    }
+
+    let pose;
+    try {
+      if (!window.Pose || !window.Camera) {
+        throw new Error('MediaPipe globals missing');
+      }
+
+      pose = new window.Pose({
+        locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/pose/${file}`,
+      });
+
+      pose.setOptions({
+        modelComplexity: 1,
+        smoothLandmarks: true,
+        enableSegmentation: false,
+        minDetectionConfidence: 0.5,
+        minTrackingConfidence: 0.5,
+      });
+
+      pose.onResults((results) => onPoseResults(results, sessionGen, pose));
+      poseInstanceRef.current = pose;
+    } catch {
+      if (pose) safeClosePose(pose);
+      if (poseInstanceRef.current === pose) poseInstanceRef.current = null;
+      if (isMountedRef.current && getSessionGuard().isCurrent(sessionGen)) {
+        setCameraError(classifyMediaPipeError('init_failed'));
+        setCameraState('error');
+        setCameraConnected(false);
+      }
+      return;
+    }
+
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: 1280, height: 720 },
+      });
+    } catch (err) {
+      safeClosePose(pose);
+      if (poseInstanceRef.current === pose) poseInstanceRef.current = null;
+      if (isMountedRef.current && getSessionGuard().isCurrent(sessionGen)) {
+        setCameraError(classifyCameraError(err));
+        setCameraState('error');
+        setCameraConnected(false);
+      }
+      return;
+    }
+
+    // If unmounted or restarted while waiting for camera permissions, release stream immediately
+    if (!isMountedRef.current || !getSessionGuard().isCurrent(sessionGen) || !videoRef.current) {
+      stopMediaStream(stream);
+      safeClosePose(pose);
+      if (poseInstanceRef.current === pose) poseInstanceRef.current = null;
+      return;
+    }
+
+    mediaStreamRef.current = stream;
+    videoRef.current.srcObject = stream;
+
+    try {
+      const camera = new window.Camera(videoRef.current, {
+        onFrame: async () => {
+          if (
+            !isMountedRef.current ||
+            !getSessionGuard().isCurrent(sessionGen) ||
+            !videoRef.current ||
+            poseInstanceRef.current !== pose ||
+            isSendingFrameRef.current
+          ) {
+            return;
+          }
+
+          isSendingFrameRef.current = true;
+          try {
+            await pose.send({ image: videoRef.current });
+            consecutiveDetectionErrorsRef.current = 0;
+          } catch {
+            consecutiveDetectionErrorsRef.current += 1;
+            if (
+              consecutiveDetectionErrorsRef.current >= MAX_CONSECUTIVE_DETECTION_ERRORS &&
+              isMountedRef.current &&
+              getSessionGuard().isCurrent(sessionGen)
+            ) {
+              cleanupMediaResources({ updateState: true });
+              setCameraError(classifyMediaPipeError('detection_failed'));
+              setCameraState('error');
+            }
+          } finally {
+            isSendingFrameRef.current = false;
+          }
+        },
+        width: 640,
+        height: 480,
+      });
+
+      cameraInstanceRef.current = camera;
+      await camera.start();
+
+      if (!isMountedRef.current || !getSessionGuard().isCurrent(sessionGen)) {
+        safeStopCamera(camera);
+        stopMediaStream(stream);
+        safeClosePose(pose);
+        if (cameraInstanceRef.current === camera) cameraInstanceRef.current = null;
+        if (mediaStreamRef.current === stream) mediaStreamRef.current = null;
+        if (poseInstanceRef.current === pose) poseInstanceRef.current = null;
+        return;
+      }
+
+      setCameraState('active');
+      setCameraError(null);
+      setCameraConnected(true);
+      speakText(tRef.current('standBackInitial'), true);
+    } catch {
+      cleanupMediaResources({ updateState: true });
+      if (isMountedRef.current) {
+        setCameraError(classifyMediaPipeError('init_failed'));
+        setCameraState('error');
+        setCameraConnected(false);
+      }
+    }
+  }, [cleanupMediaResources, getSessionGuard, onPoseResults, speakText]);
+
+  // Step Completion Handler (declared before hold timer effect)
+  const handleStepComplete = useCallback(() => {
+    clearHoldTimer();
+
+    const activeSteps = stepsRef.current;
+    const stepIdx = currentStepIndexRef.current;
+    if (stepIdx < activeSteps.length - 1) {
+      const nextIdx = stepIdx + 1;
+      resetStepState(activeSteps[nextIdx]);
+      setCurrentStepIndex(nextIdx);
+    } else {
+      setIsCompleted(true);
+      cleanupMediaResources({ updateState: true });
+      speakText(tRef.current('practiceCompleteTitle'), true);
+    }
+  }, [clearHoldTimer, cleanupMediaResources, resetStepState, speakText]);
+
+  useEffect(() => {
+    handleStepCompleteRef.current = handleStepComplete;
+  }, [handleStepComplete]);
 
   // Audio Control Handlers (user-initiated, always force)
   const handleStopAudio = () => {
@@ -115,12 +596,14 @@ export default function PracticeClient({ asana }) {
         isSpeakingRef.current = true;
         setAudioState('playing');
       } else {
+        setAudioState('playing');
         speakText(currentStepRef.current.voice_prompt, true);
       }
     }
   };
 
   const handleReplayAudio = () => {
+    setAudioState('playing');
     speakText(currentStepRef.current.voice_prompt, true);
   };
 
@@ -129,305 +612,100 @@ export default function PracticeClient({ asana }) {
   const handleContinueVisual = () => { setVisualState('playing'); setShowAltView(false); };
   const handleReplayVisual = () => { setShowAltView(false); setVisualState('playing'); };
 
-  // Step Change Effect
+  // Mount / unmount MediaPipe lifecycle
   useEffect(() => {
-    const step = steps[currentStepIndex];
-    if (!step) return;
-
-    setHoldTime(step.duration || 10);
-    setPoseState(getInitialPoseState(step));
-    setActiveError('');
-    lastSpokenErrorRef.current = '';
-
-    // Play step voice prompt on step entry (force=true so user immediately hears new instruction)
-    speakText(step.voice_prompt, true);
+    isMountedRef.current = true;
+    const startupTimer = setTimeout(() => {
+      if (isMountedRef.current) {
+        initMediaPipe();
+      }
+    }, 0);
 
     return () => {
-      if (holdTimerRef.current) clearInterval(holdTimerRef.current);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentStepIndex, language]);
-
-  // Load MediaPipe Pose Scripts
-  useEffect(() => {
-    let isMountedFlag = true;
-
-    const loadScripts = async () => {
-      try {
-        if (!window.Pose) {
-          await new Promise((resolve, reject) => {
-            const script = document.createElement('script');
-            script.src = 'https://cdn.jsdelivr.net/npm/@mediapipe/pose/pose.js';
-            script.crossOrigin = 'anonymous';
-            script.onload = resolve;
-            script.onerror = reject;
-            document.head.appendChild(script);
-          });
-        }
-        if (!window.Camera) {
-          await new Promise((resolve, reject) => {
-            const script = document.createElement('script');
-            script.src = 'https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js';
-            script.crossOrigin = 'anonymous';
-            script.onload = resolve;
-            script.onerror = reject;
-            document.head.appendChild(script);
-          });
-        }
-
-        if (isMountedFlag) {
-          initMediaPipe();
-        }
-      } catch (err) {
-        console.error('Failed to load MediaPipe CDN scripts:', err);
-      }
-    };
-
-    loadScripts();
-
-    return () => {
-      isMountedFlag = false;
-      if (cameraInstanceRef.current) {
-        cameraInstanceRef.current.stop();
-      }
-      if (poseInstanceRef.current) {
-        poseInstanceRef.current.close();
-      }
+      isMountedRef.current = false;
+      clearTimeout(startupTimer);
+      clearHoldTimer();
+      cleanupMediaResources({ updateState: false });
       if (typeof window !== 'undefined' && window.speechSynthesis) {
         window.speechSynthesis.cancel();
       }
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [cleanupMediaResources, clearHoldTimer, initMediaPipe]);
 
-  const initMediaPipe = () => {
-    if (!window.Pose) return;
+  // Speak step prompt on step/language change (external TTS synchronization only)
+  useEffect(() => {
+    const step = stepsRef.current[currentStepIndex];
+    if (!step) return;
 
-    const pose = new window.Pose({
-      locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/pose/${file}`,
-    });
+    speakText(step.voice_prompt, true);
 
-    pose.setOptions({
-      modelComplexity: 1,
-      smoothLandmarks: true,
-      enableSegmentation: false,
-      minDetectionConfidence: 0.5,
-      minTrackingConfidence: 0.5,
-    });
-
-    pose.onResults(onPoseResults);
-    poseInstanceRef.current = pose;
-
-    if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-      navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720 } })
-        .then((stream) => {
-          if (videoRef.current) {
-            videoRef.current.srcObject = stream;
-            setCameraState('active');
-            setCameraConnected(true);
-
-            const camera = new window.Camera(videoRef.current, {
-              onFrame: async () => {
-                if (videoRef.current && poseInstanceRef.current) {
-                  await poseInstanceRef.current.send({ image: videoRef.current });
-                }
-              },
-              width: 640,
-              height: 480
-            });
-            camera.start();
-            cameraInstanceRef.current = camera;
-
-            speakText(t('standBackInitial'), true);
-          }
-        })
-        .catch((err) => {
-          console.error('Camera access denied:', err);
-          setCameraState('denied');
-          setCameraConnected(false);
-        });
-    }
-  };
-
-  // MediaPipe pose results handler
-  const onPoseResults = (results) => {
-    if (!results.poseLandmarks || !canvasRef.current) return;
-
-    const canvas = canvasRef.current;
-    if (canvas.clientWidth && canvas.clientHeight &&
-        (canvas.width !== canvas.clientWidth || canvas.height !== canvas.clientHeight)) {
-      canvas.width = canvas.clientWidth;
-      canvas.height = canvas.clientHeight;
-    }
-    const ctx = canvas.getContext('2d');
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-    const landmarks = results.poseLandmarks;
-
-    // If paused, just draw a dim skeleton and exit
-    if (isPausedRef.current) {
-      drawSkeleton(ctx, landmarks, '#6b7280');
-      return;
-    }
-
-    // --- Calibration Phase ---
-    const keyJoints = [11, 12, 23, 24, 25, 26, 27, 28];
-    const visibleCount = keyJoints.reduce((acc, idx) =>
-      landmarks[idx] && landmarks[idx].visibility > 0.5 ? acc + 1 : acc, 0);
-    const calibrationRatio = visibleCount / keyJoints.length;
-    setCalibrationProgress(Math.floor(calibrationRatio * 100));
-
-    if (!isCalibratedRef.current) {
-      drawSkeleton(ctx, landmarks, '#ef4444');
-      if (calibrationRatio >= 0.9) {
-        isCalibratedRef.current = true;
-        setIsCalibrated(true);
-        speakText(t('calibSuccess'), true);
-      } else {
-        const calibErr = t('calibStepBack');
-        setActiveError(calibErr);
-        if (lastSpokenErrorRef.current !== calibErr) {
-          lastSpokenErrorRef.current = calibErr;
-          speakText(calibErr, false);
-        }
-      }
-      return;
-    }
-
-    // --- Active Pose Validation ---
-    const step = currentStepRef.current;
-    const { poseState: activeState, activeError: errorMessage } = evaluateStepValidation(
-      step,
-      landmarks,
-      validateRule
-    );
-
-    setPoseState(activeState);
-    setActiveError(errorMessage);
-
-    // Speak correction ONCE when a NEW error appears; speak success ONCE when corrected
-    // Never speak "postureCorrected" for unvalidated/guided-timer steps.
-    if ((activeState === 'incorrect' || activeState === 'partially-correct') && errorMessage) {
-      if (lastSpokenErrorRef.current !== errorMessage) {
-        lastSpokenErrorRef.current = errorMessage;
-        speakText(errorMessage, false);
-      }
-    } else if (activeState === 'correct') {
-      if (lastSpokenErrorRef.current !== 'correct') {
-        lastSpokenErrorRef.current = 'correct';
-        speakText(t('postureCorrected'), false);
-      }
-    }
-
-    // Draw Skeleton with appropriate color (neutral sky blue when step has no validation rules)
-    const color =
-      activeState === 'correct'
-        ? '#2ea44f'
-        : activeState === 'unvalidated'
-          ? '#38bdf8'
-          : activeState === 'partially-correct'
-            ? '#eab308'
-            : '#ef4444';
-    drawSkeleton(ctx, landmarks, color);
-  };
-
-  // Skeleton Drawing Helper
-  const drawSkeleton = (ctx, landmarks, color) => {
-    const connections = [
-      [11, 12], [11, 13], [13, 15],
-      [12, 14], [14, 16],
-      [11, 23], [12, 24], [23, 24],
-      [23, 25], [25, 27],
-      [24, 26], [26, 28]
-    ];
-
-    ctx.lineWidth = 4;
-    ctx.strokeStyle = color;
-    ctx.fillStyle = color;
-
-    // Draw connecting bones
-    connections.forEach(([i, j]) => {
-      const p1 = landmarks[i];
-      const p2 = landmarks[j];
-      if (p1 && p2 && p1.visibility > 0.4 && p2.visibility > 0.4) {
-        ctx.beginPath();
-        ctx.moveTo(p1.x * ctx.canvas.width, p1.y * ctx.canvas.height);
-        ctx.lineTo(p2.x * ctx.canvas.width, p2.y * ctx.canvas.height);
-        ctx.stroke();
-      }
-    });
-
-    // Draw key joint points
-    [11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28].forEach((i) => {
-      const p = landmarks[i];
-      if (p && p.visibility > 0.4) {
-        ctx.beginPath();
-        ctx.arc(p.x * ctx.canvas.width, p.y * ctx.canvas.height, 6, 0, 2 * Math.PI);
-        ctx.fill();
-      }
-    });
-  };
+    return () => {
+      clearHoldTimer();
+    };
+  }, [currentStepIndex, language, speakText, clearHoldTimer]);
 
   // Hold Timer Effect
   useEffect(() => {
-    if (!isCalibrated || isPaused || isCompleted) return;
+    if (!shouldAdvanceHoldTimer({ isCalibrated, isPaused, isCompleted, poseState })) {
+      clearHoldTimer();
+      return;
+    }
 
-    if (shouldAdvanceHoldTimer({ isCalibrated, isPaused, isCompleted, poseState })) {
-      if (!holdTimerRef.current) {
-        holdTimerRef.current = setInterval(() => {
-          setHoldTime((prev) => {
-            if (prev <= 1) {
-              clearInterval(holdTimerRef.current);
-              holdTimerRef.current = null;
-              handleStepComplete();
-              return 0;
-            }
-            return prev - 1;
-          });
-        }, 1000);
-      }
-    } else {
-      if (holdTimerRef.current) {
-        clearInterval(holdTimerRef.current);
-        holdTimerRef.current = null;
-      }
+    if (!holdTimerRef.current) {
+      holdTimerRef.current = setInterval(() => {
+        const next = holdTimeRef.current - 1;
+        if (next <= 0) {
+          clearHoldTimer();
+          holdTimeRef.current = 0;
+          setHoldTime(0);
+          handleStepCompleteRef.current();
+        } else {
+          holdTimeRef.current = next;
+          setHoldTime(next);
+        }
+      }, 1000);
     }
 
     return () => {
-      if (holdTimerRef.current) {
-        clearInterval(holdTimerRef.current);
-        holdTimerRef.current = null;
-      }
+      clearHoldTimer();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [poseState, isCalibrated, isPaused, isCompleted]);
-
-  // Step Completion Handler
-  const handleStepComplete = () => {
-    if (holdTimerRef.current) {
-      clearInterval(holdTimerRef.current);
-      holdTimerRef.current = null;
-    }
-
-    if (currentStepIndex < steps.length - 1) {
-      setCurrentStepIndex((prev) => prev + 1);
-    } else {
-      setIsCompleted(true);
-      if (cameraInstanceRef.current) {
-        cameraInstanceRef.current.stop();
-      }
-      speakText(t('practiceCompleteTitle'), true);
-    }
-  };
+  }, [poseState, isCalibrated, isPaused, isCompleted, clearHoldTimer]);
 
   // Manual Controls
   const handleRestart = () => {
-    setHoldTime(currentStep.duration || 10);
-    setPoseState(getInitialPoseState(currentStep));
-    setActiveError('');
-    lastSpokenErrorRef.current = '';
+    isPausedRef.current = false;
+    setIsPaused(false);
     setIsCompleted(false);
+    resetStepState(currentStep);
     speakText(currentStep.voice_prompt, true);
+    if (cameraState !== 'active' && cameraState !== 'loading') {
+      initMediaPipe();
+    }
+  };
+
+  const handleFullRestart = () => {
+    clearHoldTimer();
+    if (typeof window !== 'undefined' && window.speechSynthesis) {
+      window.speechSynthesis.cancel();
+      isSpeakingRef.current = false;
+    }
+    setAudioState('idle');
+    setIsCompleted(false);
+    setIsPaused(false);
+    isPausedRef.current = false;
+    setIsCalibrated(false);
+    isCalibratedRef.current = false;
+    lastCalibrationProgressRef.current = 0;
+    setCalibrationProgress(0);
+    resetStepState(steps[0]);
+    setCurrentStepIndex(0);
+    initMediaPipe();
+  };
+
+  const handleSelectStep = (idx) => {
+    if (idx === currentStepIndex || idx < 0 || idx >= steps.length) return;
+    resetStepState(steps[idx]);
+    setCurrentStepIndex(idx);
   };
 
   const handlePause = () => {
@@ -436,10 +714,7 @@ export default function PracticeClient({ asana }) {
     isPausedRef.current = nextPausedState;
 
     if (nextPausedState) {
-      if (holdTimerRef.current) {
-        clearInterval(holdTimerRef.current);
-        holdTimerRef.current = null;
-      }
+      clearHoldTimer();
       if (typeof window !== 'undefined' && window.speechSynthesis) {
         window.speechSynthesis.cancel();
         isSpeakingRef.current = false;
@@ -475,12 +750,7 @@ export default function PracticeClient({ asana }) {
             </p>
             <div className="flex flex-col sm:flex-row gap-3 justify-center">
               <button
-                onClick={() => {
-                  setCurrentStepIndex(0);
-                  setIsCompleted(false);
-                  setIsCalibrated(false);
-                  initMediaPipe();
-                }}
+                onClick={handleFullRestart}
                 className="px-6 py-3 rounded-xl font-bold text-sm bg-flow-green hover:bg-flow-green-hover text-white shadow-lg shadow-emerald-950/40 transition"
               >
                 {t('restartPractice')}
@@ -520,6 +790,30 @@ export default function PracticeClient({ asana }) {
                 <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-ping"></span>
                 <span>{t('liveCamera')}</span>
               </div>
+              {cameraState === 'loading' && (
+                <div className="absolute inset-0 z-20 bg-black/80 backdrop-blur-sm flex flex-col items-center justify-center p-6 text-center space-y-3">
+                  <Activity className="w-7 h-7 text-flow-green animate-spin" />
+                  <p className="text-xs text-gray-200 font-medium">{t('cameraRequesting')}</p>
+                </div>
+              )}
+              {cameraState === 'error' && cameraError && (
+                <div className="absolute inset-0 z-30 bg-black/85 backdrop-blur-sm flex flex-col items-center justify-center p-6 text-center space-y-4">
+                  <ShieldAlert className="w-8 h-8 text-red-400" />
+                  <div className="max-w-xs space-y-1.5">
+                    <p className="text-xs font-bold uppercase tracking-wider text-red-300">{t('cameraOffline')}</p>
+                    <p className="text-xs text-gray-200 leading-relaxed">{cameraError.message}</p>
+                  </div>
+                  {cameraError.retryable && (
+                    <button
+                      onClick={initMediaPipe}
+                      className="px-4 py-2 rounded-lg text-xs font-semibold bg-flow-green hover:bg-flow-green-hover text-white transition flex items-center gap-1.5"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Retry</span>
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Right 50%: 2D Animated Target Pose Guide */}
@@ -751,7 +1045,7 @@ export default function PracticeClient({ asana }) {
                 {steps.map((step, idx) => (
                   <React.Fragment key={idx}>
                     <button
-                      onClick={() => setCurrentStepIndex(idx)}
+                      onClick={() => handleSelectStep(idx)}
                       className="flex flex-col items-center flex-1 focus:outline-none group"
                     >
                       <div className={`w-2.5 h-2.5 rounded-full transition-all duration-300 ${

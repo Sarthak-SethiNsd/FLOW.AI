@@ -1,6 +1,6 @@
 'use client';
 
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useSyncExternalStore } from 'react';
 import { UI_TRANSLATIONS } from '@/locales/translations';
 import { POSE_TRANSLATIONS } from '@/locales/poseTranslations';
 
@@ -12,42 +12,77 @@ const LanguageContext = createContext({
   isMounted: false,
 });
 
-export function LanguageProvider({ children }) {
-  /**
-   * IMPORTANT: Always initialize with 'en' — never read localStorage here.
-   *
-   * Next.js client components are pre-rendered on the server where window/
-   * localStorage don't exist. If we read localStorage in the useState initializer
-   * it runs on the client during hydration with a DIFFERENT value than the server
-   * rendered ('en'), causing a React hydration mismatch error.
-   *
-   * The correct pattern: start with the same default on both server and client,
-   * then update from localStorage in useEffect (client-only, after hydration).
-   */
-  const [language, setLanguageState] = useState('en');
-  const [isMounted, setIsMounted] = useState(false);
+// External store backing language persistence in localStorage.
+// Server snapshot is always 'en' so SSR and initial hydration always match.
+let fallbackLanguage = 'en';
+const languageListeners = new Set();
 
-  useEffect(() => {
-    // This runs only on the client, after hydration is complete — safe to read localStorage.
-    setIsMounted(true);
-    try {
-      const saved = localStorage.getItem('lang');
-      if (saved === 'hi' || saved === 'en') {
-        setLanguageState(saved);
-      }
-    } catch (e) {
-      console.warn('localStorage read error:', e);
+function notifyLanguageListeners() {
+  for (const listener of languageListeners) {
+    listener();
+  }
+}
+
+function subscribeLanguage(listener) {
+  languageListeners.add(listener);
+  const handleStorage = (event) => {
+    if (event.key === 'lang' || event.key === null) {
+      listener();
     }
-  }, []);
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('storage', handleStorage);
+  }
+  return () => {
+    languageListeners.delete(listener);
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('storage', handleStorage);
+    }
+  };
+}
+
+function getLanguageSnapshot() {
+  try {
+    const saved = localStorage.getItem('lang');
+    if (saved === 'hi' || saved === 'en') {
+      fallbackLanguage = saved;
+      return saved;
+    }
+  } catch (e) {
+    console.warn('localStorage read error:', e);
+  }
+  return fallbackLanguage;
+}
+
+function getServerLanguageSnapshot() {
+  return 'en';
+}
+
+const emptySubscribe = () => () => {};
+const getClientMounted = () => true;
+const getServerMounted = () => false;
+
+export function LanguageProvider({ children }) {
+  const language = useSyncExternalStore(
+    subscribeLanguage,
+    getLanguageSnapshot,
+    getServerLanguageSnapshot
+  );
+  const isMounted = useSyncExternalStore(
+    emptySubscribe,
+    getClientMounted,
+    getServerMounted
+  );
 
   const setLanguage = (newLang) => {
     if (newLang !== 'en' && newLang !== 'hi') return;
-    setLanguageState(newLang);
+    fallbackLanguage = newLang;
     try {
       localStorage.setItem('lang', newLang);
     } catch (e) {
       console.warn('localStorage write error:', e);
     }
+    notifyLanguageListeners();
   };
 
   /**
