@@ -5,7 +5,7 @@ const nextConfig = {
   // fs.readFileSync on public/asanas/ works locally but fails on Vercel because
   // dynamic filesystem reads are not statically traceable by the bundler.
   outputFileTracingIncludes: {
-    '/*': ['./public/asanas/**/*', './public/content/**/*'],
+    '/*': ['./public/asanas/**/*'],
   },
   serverExternalPackages: ['firebase-admin'],
 };

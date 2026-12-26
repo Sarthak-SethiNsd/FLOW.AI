@@ -64,32 +64,29 @@ Built with **Next.js 16 (App Router)**, **React 19**, and **Tailwind CSS v4**.
 ## ✏️ How to Edit Content
 
 ### Editing About & Homepage Text
-All website content text is stored in JSON files under `public/content/` so you can easily edit it without changing any code:
+All website UI copy (English and Hindi) is managed centrally in [`src/locales/translations.js`](file:///c:/Users/LENOVO/Desktop/Websites/Yoga-Project/src/locales/translations.js) and consumed via the `useLanguage()` hook.
 
-- **About Page Text**: [`public/content/about.json`](file:///c:/Users/LENOVO/Desktop/Websites/Yoga-Project/public/content/about.json)
-- **Homepage Text**: [`public/content/homepage.json`](file:///c:/Users/LENOVO/Desktop/Websites/Yoga-Project/public/content/homepage.json)
+Pose-specific translations live in [`src/locales/poseTranslations.js`](file:///c:/Users/LENOVO/Desktop/Websites/Yoga-Project/src/locales/poseTranslations.js).
 
 ---
 
 ## 📂 How Poses Are Structured
 
-Each yoga pose lives in its own folder under `public/asanas/`. The website automatically reads these folders and builds pages for each pose.
+Each yoga pose lives in its own folder under `public/asanas/` and is statically registered in [`src/data/asanas-registry.js`](file:///c:/Users/LENOVO/Desktop/Websites/Yoga-Project/src/data/asanas-registry.js). Animated 2D skeleton guides are defined in [`src/components/YogaSVG.js`](file:///c:/Users/LENOVO/Desktop/Websites/Yoga-Project/src/components/YogaSVG.js) (`ASANA_GUIDE_DATA`).
 
 ```
 public/asanas/
 ├── tadasana/
-│   ├── config.json       ← steps, instructions, voice prompts, validation rules
-│   └── animation.svg     ← animated 2D stick figure guide
+│   └── config.json       ← steps, instructions, voice prompts, validation rules
 ├── balasana/
-│   ├── config.json
-│   └── animation.svg
+│   └── config.json
 ...
 ```
 
 To add a new pose:
 1. Create a new folder under `public/asanas/[pose-name]/`
 2. Add a `config.json` with the pose steps and rules (follow existing files as a template)
-3. Add an `animation.svg` for the animated guide
+3. Register the pose in `src/data/asanas-registry.js` and add its keyframe guide in `src/components/YogaSVG.js`
 4. Restart the dev server — the new pose appears automatically
 
 ---
