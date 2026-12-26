@@ -1,10 +1,16 @@
 'use client';
 
-import React, { useState, useEffect, useRef } from 'react';
-import { MessageSquare, X, Send, Loader2, LogIn, Sparkles } from 'lucide-react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { MessageSquare, X, Send, Loader2, LogIn, Sparkles, Trash2 } from 'lucide-react';
 import { useAuth } from '@/context/AuthContext';
 import { useLanguage } from '@/context/LanguageContext';
 import ChatbotMarkdown from '@/components/ChatbotMarkdown';
+import {
+  createWelcomeMessage,
+  resolveMessageContent,
+  isQuotaWindowExpired,
+  getQuotaRefreshDelayMs,
+} from '@/utils/uxHelpers';
 
 // ---------------------------------------------------------------------------
 // Recommendation Note Component
@@ -142,8 +148,8 @@ export default function Chatbot({ asanaContext = null, variant = 'floating', pos
 
   const [isOpen, setIsOpen] = useState(initialOpen);
   const [signingIn, setSigningIn] = useState(false);
-  const [messages, setMessages] = useState([
-    { role: 'assistant', content: t('chatbotWelcome') }
+  const [messages, setMessages] = useState(() => [
+    createWelcomeMessage(t('chatbotWelcome'))
   ]);
   const [inputValue, setInputValue] = useState('');
   const [isLoading, setIsLoading] = useState(false);
@@ -153,7 +159,24 @@ export default function Chatbot({ asanaContext = null, variant = 'floating', pos
     hasActiveWindow: false,
     isLowQuota: false
   });
+  const [, setQuotaTick] = useState(0);
   const messagesEndRef = useRef(null);
+  const quotaRef = useRef(quota);
+  const refreshedExpiryRef = useRef(null);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    quotaRef.current = quota;
+  }, [quota]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  const welcomeText = t('chatbotWelcome');
 
   // Auto-scroll to bottom of chat
   useEffect(() => {
@@ -162,47 +185,81 @@ export default function Chatbot({ asanaContext = null, variant = 'floating', pos
     }
   }, [messages, isOpen]);
 
+  const fetchQuota = useCallback(async () => {
+    if (!isAuthenticated || !user) return;
+    try {
+      let token = '';
+      if (typeof user.getIdToken === 'function') {
+        token = await user.getIdToken();
+      }
+      if (!token || !isMountedRef.current) return;
+
+      const res = await fetch('/api/groq-chat/quota', {
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      if (!res.ok || !isMountedRef.current) return;
+
+      const data = await res.json();
+      if (data?.quota && isMountedRef.current) {
+        if (!isQuotaWindowExpired(data.quota)) {
+          refreshedExpiryRef.current = null;
+        }
+        setQuota(data.quota);
+      }
+    } catch (err) {
+      console.error('[Chatbot] Failed to fetch quota:', err);
+    }
+  }, [isAuthenticated, user]);
+
   // Fetch quota when user is authenticated or when chatbot opens
   useEffect(() => {
     if (!isAuthenticated || !user) return;
 
-    let isMounted = true;
-    const fetchQuota = async () => {
-      try {
-        let token = '';
-        if (typeof user.getIdToken === 'function') {
-          token = await user.getIdToken();
-        }
-        if (!token) return;
+    const timer = setTimeout(() => {
+      fetchQuota();
+    }, 0);
 
-        const res = await fetch('/api/groq-chat/quota', {
-          headers: { 'Authorization': `Bearer ${token}` }
-        });
-        if (res.ok && isMounted) {
-          const data = await res.json();
-          if (data?.quota) {
-            setQuota(data.quota);
-          }
-        }
-      } catch (err) {
-        console.error('[Chatbot] Failed to fetch quota:', err);
-      }
-    };
-
-    fetchQuota();
-
-    // Re-check countdown/quota every 60 seconds while open
+    // Re-render countdown every 60 seconds and refresh from server if the window expired
     const interval = setInterval(() => {
-      if (isMounted) {
-        setQuota(prev => ({ ...prev }));
+      if (!isMountedRef.current) return;
+      setQuotaTick((n) => n + 1);
+      const currentQuota = quotaRef.current;
+      if (
+        isQuotaWindowExpired(currentQuota) &&
+        refreshedExpiryRef.current !== currentQuota.windowExpiresAt
+      ) {
+        refreshedExpiryRef.current = currentQuota.windowExpiresAt;
+        fetchQuota();
       }
     }, 60000);
 
     return () => {
-      isMounted = false;
+      clearTimeout(timer);
       clearInterval(interval);
     };
-  }, [isAuthenticated, user, isOpen]);
+  }, [isAuthenticated, user, isOpen, fetchQuota]);
+
+  // Targeted refresh right after the active quota window expires
+  useEffect(() => {
+    if (!isAuthenticated || !user) return;
+    const delayMs = getQuotaRefreshDelayMs(quota);
+    if (delayMs === null) return;
+
+    const expiryKey = quota.windowExpiresAt;
+    const expiryTimer = setTimeout(() => {
+      if (isMountedRef.current && refreshedExpiryRef.current !== expiryKey) {
+        refreshedExpiryRef.current = expiryKey;
+        fetchQuota();
+      }
+    }, delayMs);
+
+    return () => clearTimeout(expiryTimer);
+  }, [isAuthenticated, user, quota, fetchQuota]);
+
+  const handleClearChat = () => {
+    setMessages([createWelcomeMessage(welcomeText)]);
+    setInputValue('');
+  };
 
   // -------------------------------------------------------------------------
   // Don't render at all if:
@@ -248,7 +305,10 @@ export default function Chatbot({ asanaContext = null, variant = 'floating', pos
         return;
       }
 
-      const history = messages.map(msg => ({ role: msg.role, content: msg.content }));
+      const history = messages.map(msg => ({
+        role: msg.role,
+        content: resolveMessageContent(msg, welcomeText),
+      }));
       
       const response = await fetch('/api/groq-chat', {
         method: 'POST',
@@ -266,6 +326,9 @@ export default function Chatbot({ asanaContext = null, variant = 'floating', pos
       const data = await response.json();
       
       if (data?.quota) {
+        if (!isQuotaWindowExpired(data.quota)) {
+          refreshedExpiryRef.current = null;
+        }
         setQuota(data.quota);
       }
 
@@ -277,11 +340,14 @@ export default function Chatbot({ asanaContext = null, variant = 'floating', pos
           content: t('lowQuotaWarning') || 'Your AI allowance is currently too low for another question.'
         }]);
       } else {
-        setMessages(prev => [...prev, { role: 'assistant', content: `Error: ${data.error || 'Failed to generate response.'}` }]);
+        setMessages(prev => [...prev, {
+          role: 'assistant',
+          content: t('chatbotErrorPrefix', { error: data.error || t('chatbotGenericError') })
+        }]);
       }
     } catch (err) {
       console.error('Chat error:', err);
-      setMessages(prev => [...prev, { role: 'assistant', content: 'Connection error. Please try again.' }]);
+      setMessages(prev => [...prev, { role: 'assistant', content: t('chatbotConnectionError') }]);
     } finally {
       setIsLoading(false);
     }
@@ -321,13 +387,25 @@ export default function Chatbot({ asanaContext = null, variant = 'floating', pos
                   {t('chatbotHeaderTitle')}
                 </span>
               </div>
-              <button
-                onClick={() => setIsOpen(false)}
-                className="text-gray-400 hover:text-white transition"
-                aria-label="Close"
-              >
-                <X className="w-4 h-4" />
-              </button>
+              <div className="flex items-center space-x-1.5">
+                {isAuthenticated && (
+                  <button
+                    onClick={handleClearChat}
+                    className="text-gray-400 hover:text-white transition p-1 rounded hover:bg-[#30363d]"
+                    title={t('chatbotClear')}
+                    aria-label={t('chatbotClear')}
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
+                <button
+                  onClick={() => setIsOpen(false)}
+                  className="text-gray-400 hover:text-white transition p-1 rounded hover:bg-[#30363d]"
+                  aria-label={t('closeLabel')}
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             </div>
 
             {/* Auth gate — unauthenticated users see sign-in prompt */}
@@ -374,22 +452,25 @@ export default function Chatbot({ asanaContext = null, variant = 'floating', pos
                   {/* AI Usage Indicator directly below Recommendation Note */}
                   <AiUsageIndicator quota={quota} t={t} compact />
 
-                  {messages.map((msg, index) => (
-                    <div
-                      key={index}
-                      className={`max-w-[80%] min-w-0 px-3 py-2.5 rounded-lg leading-relaxed ${
-                        msg.role === 'user'
-                          ? 'bg-flow-green/20 text-white border border-flow-green/25 self-end rounded-br-none'
-                          : 'bg-[#21262d] text-gray-300 border border-[#30363d] self-start rounded-bl-none'
-                      }`}
-                    >
-                      {msg.role === 'assistant' ? (
-                        <ChatbotMarkdown content={msg.content} />
-                      ) : (
-                        msg.content
-                      )}
-                    </div>
-                  ))}
+                  {messages.map((msg, index) => {
+                    const content = resolveMessageContent(msg, welcomeText);
+                    return (
+                      <div
+                        key={index}
+                        className={`max-w-[80%] min-w-0 px-3 py-2.5 rounded-lg leading-relaxed ${
+                          msg.role === 'user'
+                            ? 'bg-flow-green/20 text-white border border-flow-green/25 self-end rounded-br-none'
+                            : 'bg-[#21262d] text-gray-300 border border-[#30363d] self-start rounded-bl-none'
+                        }`}
+                      >
+                        {msg.role === 'assistant' ? (
+                          <ChatbotMarkdown content={content} />
+                        ) : (
+                          content
+                        )}
+                      </div>
+                    );
+                  })}
                   {isLoading && (
                     <div className="bg-[#21262d] text-gray-400 border border-[#30363d] max-w-[80%] px-3 py-2.5 rounded-lg rounded-bl-none self-start flex items-center space-x-1">
                       <Loader2 className="w-3.5 h-3.5 animate-spin text-flow-green" />
@@ -442,9 +523,9 @@ export default function Chatbot({ asanaContext = null, variant = 'floating', pos
   // -------------------------------------------------------------------------
   if (variant === 'workspace') {
     return (
-      <div className="w-full h-full flex flex-col relative bg-panel overflow-hidden">
+      <div className="w-full h-full flex flex-col relative bg-panel overflow-hidden select-text">
         {/* Workspace Header */}
-        <div className="bg-[#0d1117] border-b border-[#30363d] px-4 py-3 flex items-center justify-between flex-shrink-0">
+        <div className="bg-[#0d1117] border-b border-[#30363d] px-4 py-3 flex items-center justify-between flex-shrink-0 select-none">
           <div className="flex items-center space-x-2">
             <span className="w-1.5 h-1.5 rounded-full bg-flow-green animate-pulse flex-shrink-0" />
             <span className="text-xs font-bold text-white tracking-wide uppercase">{t('chatbotHeaderTitle')}</span>
@@ -455,13 +536,25 @@ export default function Chatbot({ asanaContext = null, variant = 'floating', pos
             )}
           </div>
           {isOpen && (
-            <button
-              onClick={() => setIsOpen(false)}
-              className="text-gray-400 hover:text-white transition p-1 rounded hover:bg-[#21262d]"
-              aria-label="Close"
-            >
-              <X className="w-4 h-4" />
-            </button>
+            <div className="flex items-center space-x-1">
+              {isAuthenticated && (
+                <button
+                  onClick={handleClearChat}
+                  className="text-gray-400 hover:text-white transition p-1 rounded hover:bg-[#21262d]"
+                  title={t('chatbotClear')}
+                  aria-label={t('chatbotClear')}
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              )}
+              <button
+                onClick={() => setIsOpen(false)}
+                className="text-gray-400 hover:text-white transition p-1 rounded hover:bg-[#21262d]"
+                aria-label={t('closeLabel')}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
           )}
         </div>
 
@@ -470,8 +563,8 @@ export default function Chatbot({ asanaContext = null, variant = 'floating', pos
           <div className="px-4 py-2 bg-flow-green/5 border-b border-[#30363d] flex-shrink-0">
             <p className="text-[10px] text-gray-500 font-semibold uppercase tracking-wider mb-0.5">
               {asanaContext.currentStep && asanaContext.totalSteps
-                ? `Step ${asanaContext.currentStep} of ${asanaContext.totalSteps}`
-                : 'Current Step'}
+                ? t('stepCount', { step: asanaContext.currentStep, total: asanaContext.totalSteps })
+                : t('currentStepLabel')}
             </p>
             <p className="text-xs text-gray-300 leading-relaxed line-clamp-2">{asanaContext.instruction}</p>
           </div>
@@ -541,22 +634,25 @@ export default function Chatbot({ asanaContext = null, variant = 'floating', pos
                   {/* AI Usage Indicator directly below Recommendation Note */}
                   <AiUsageIndicator quota={quota} t={t} compact />
 
-                  {messages.map((msg, index) => (
-                    <div
-                      key={index}
-                      className={`max-w-[85%] min-w-0 px-3.5 py-2.5 rounded-lg leading-relaxed ${
-                        msg.role === 'user'
-                          ? 'bg-flow-green/20 text-white border border-flow-green/25 self-end rounded-br-none'
-                          : 'bg-[#21262d] text-gray-300 border border-[#30363d] self-start rounded-bl-none'
-                      }`}
-                    >
-                      {msg.role === 'assistant' ? (
-                        <ChatbotMarkdown content={msg.content} />
-                      ) : (
-                        msg.content
-                      )}
-                    </div>
-                  ))}
+                  {messages.map((msg, index) => {
+                    const content = resolveMessageContent(msg, welcomeText);
+                    return (
+                      <div
+                        key={index}
+                        className={`max-w-[85%] min-w-0 px-3.5 py-2.5 rounded-lg leading-relaxed ${
+                          msg.role === 'user'
+                            ? 'bg-flow-green/20 text-white border border-flow-green/25 self-end rounded-br-none'
+                            : 'bg-[#21262d] text-gray-300 border border-[#30363d] self-start rounded-bl-none'
+                        }`}
+                      >
+                        {msg.role === 'assistant' ? (
+                          <ChatbotMarkdown content={content} />
+                        ) : (
+                          content
+                        )}
+                      </div>
+                    );
+                  })}
                   {isLoading && (
                     <div className="bg-[#21262d] text-gray-400 border border-[#30363d] max-w-[80%] px-3.5 py-2.5 rounded-lg rounded-bl-none self-start flex items-center space-x-1.5">
                       <Loader2 className="w-3.5 h-3.5 animate-spin text-flow-green" />
@@ -632,13 +728,25 @@ export default function Chatbot({ asanaContext = null, variant = 'floating', pos
                 {t('chatbotHeaderTitle')}
               </span>
             </div>
-            <button
-              onClick={() => setIsOpen(false)}
-              className="text-gray-400 hover:text-white transition"
-              aria-label="Close"
-            >
-              <X className="w-4 h-4" />
-            </button>
+            <div className="flex items-center space-x-1.5">
+              {isAuthenticated && (
+                <button
+                  onClick={handleClearChat}
+                  className="text-gray-400 hover:text-white transition p-1 rounded hover:bg-[#30363d]"
+                  title={t('chatbotClear')}
+                  aria-label={t('chatbotClear')}
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              )}
+              <button
+                onClick={() => setIsOpen(false)}
+                className="text-gray-400 hover:text-white transition p-1 rounded hover:bg-[#30363d]"
+                aria-label={t('closeLabel')}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
           </div>
 
           {/* ---------------------------------------------------------------
@@ -690,22 +798,25 @@ export default function Chatbot({ asanaContext = null, variant = 'floating', pos
                 {/* AI Usage Indicator directly below Recommendation Note */}
                 <AiUsageIndicator quota={quota} t={t} compact />
 
-                {messages.map((msg, index) => (
-                  <div
-                    key={index}
-                    className={`max-w-[80%] min-w-0 px-3 py-2.5 rounded-lg leading-relaxed ${
-                      msg.role === 'user'
-                        ? 'bg-flow-green/20 text-white border border-flow-green/25 self-end rounded-br-none'
-                        : 'bg-[#21262d] text-gray-300 border border-[#30363d] self-start rounded-bl-none'
-                    }`}
-                  >
-                    {msg.role === 'assistant' ? (
-                      <ChatbotMarkdown content={msg.content} />
-                    ) : (
-                      msg.content
-                    )}
-                  </div>
-                ))}
+                {messages.map((msg, index) => {
+                  const content = resolveMessageContent(msg, welcomeText);
+                  return (
+                    <div
+                      key={index}
+                      className={`max-w-[80%] min-w-0 px-3 py-2.5 rounded-lg leading-relaxed ${
+                        msg.role === 'user'
+                          ? 'bg-flow-green/20 text-white border border-flow-green/25 self-end rounded-br-none'
+                          : 'bg-[#21262d] text-gray-300 border border-[#30363d] self-start rounded-bl-none'
+                      }`}
+                    >
+                      {msg.role === 'assistant' ? (
+                        <ChatbotMarkdown content={content} />
+                      ) : (
+                        content
+                      )}
+                    </div>
+                  );
+                })}
                 {isLoading && (
                   <div className="bg-[#21262d] text-gray-400 border border-[#30363d] max-w-[80%] px-3 py-2.5 rounded-lg rounded-bl-none self-start flex items-center space-x-1">
                     <Loader2 className="w-3.5 h-3.5 animate-spin text-flow-green" />

@@ -298,7 +298,7 @@ export default function WatchClient({ asana }) {
             </div>
 
             {/* Step Instruction */}
-            <div className="p-3.5 bg-card-bg rounded-lg border border-border-dark">
+            <div className="p-3.5 bg-card-bg rounded-lg border border-border-dark select-text">
               <p className="text-[10px] font-bold uppercase text-gray-500 mb-1 tracking-wider">
                 {t('stepHeader', { step: currentStep.step_number })}
               </p>
@@ -308,11 +308,11 @@ export default function WatchClient({ asana }) {
             </div>
 
             {/* Voice Guide */}
-            <div className="p-3 bg-[#0d1117] rounded-lg border border-border-dark">
+            <div className="p-3 bg-[#0d1117] rounded-lg border border-border-dark select-text">
               <div className="flex items-center space-x-2 mb-1.5">
                 <Volume2 className={`w-3.5 h-3.5 flex-shrink-0 ${audioState === 'playing' ? 'text-flow-green animate-pulse' : 'text-gray-500'}`} />
                 <p className="text-[10px] font-bold uppercase text-gray-500 tracking-wider">
-                  {audioState === 'playing' ? 'Voice Guide Speaking…' : 'Voice Guide Text'}
+                  {audioState === 'playing' ? t('voiceSpeaking') : t('voiceText')}
                 </p>
               </div>
               <p className="text-xs text-gray-300 leading-relaxed">{currentStep.voice_prompt}</p>

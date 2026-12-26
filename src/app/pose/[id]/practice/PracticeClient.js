@@ -22,6 +22,7 @@ import {
 } from '@/utils/mediaLifecycle';
 import { Play, Pause, RotateCcw, ChevronRight, ArrowLeft, Volume2, ShieldAlert, CheckCircle, Activity, Square } from 'lucide-react';
 import { useLanguage } from '@/context/LanguageContext';
+import { getMediaErrorTranslationKey } from '@/utils/uxHelpers';
 
 const MEDIAPIPE_POSE_SCRIPT_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/pose/pose.js';
 const MEDIAPIPE_CAMERA_SCRIPT_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js';
@@ -801,7 +802,7 @@ export default function PracticeClient({ asana }) {
                   <ShieldAlert className="w-8 h-8 text-red-400" />
                   <div className="max-w-xs space-y-1.5">
                     <p className="text-xs font-bold uppercase tracking-wider text-red-300">{t('cameraOffline')}</p>
-                    <p className="text-xs text-gray-200 leading-relaxed">{cameraError.message}</p>
+                    <p className="text-xs text-gray-200 leading-relaxed">{t(getMediaErrorTranslationKey(cameraError.code))}</p>
                   </div>
                   {cameraError.retryable && (
                     <button
@@ -809,7 +810,7 @@ export default function PracticeClient({ asana }) {
                       className="px-4 py-2 rounded-lg text-xs font-semibold bg-flow-green hover:bg-flow-green-hover text-white transition flex items-center gap-1.5"
                     >
                       <RotateCcw className="w-3.5 h-3.5" />
-                      <span>Retry</span>
+                      <span>{t('retry')}</span>
                     </button>
                   )}
                 </div>
@@ -872,7 +873,7 @@ export default function PracticeClient({ asana }) {
               <div className="flex items-center justify-center space-x-2 bg-black/60 px-3.5 py-1 rounded-full backdrop-blur-md inline-flex border border-white/10">
                 {!isCalibrated ? (
                   <span className="text-red-400 animate-pulse font-medium text-xs">
-                    CALIBRATION: {calibrationProgress}%
+                    {t('calibrationLabel')} {calibrationProgress}%
                   </span>
                 ) : isPaused ? (
                   <span className="text-blue-400 font-medium text-xs">{t('timerPaused')}</span>
@@ -880,9 +881,9 @@ export default function PracticeClient({ asana }) {
                   <>
                     <Activity className={`w-3.5 h-3.5 ${poseState === 'correct' ? 'text-flow-green animate-spin' : 'text-yellow-500 animate-pulse'}`} />
                     <span className="font-mono text-white text-xs font-medium">
-                      HOLD: <b className={poseState === 'correct' ? 'text-flow-green' : 'text-yellow-500'}>
+                      {t('holdLabel')} <b className={poseState === 'correct' ? 'text-flow-green' : 'text-yellow-500'}>
                         00:{holdTime < 10 ? `0${holdTime}` : holdTime}
-                      </b> / 00:{(currentStep.duration || 10) < 10 ? `0${currentStep.duration || 10}` : currentStep.duration || 10} seconds
+                      </b> / 00:{(currentStep.duration || 10) < 10 ? `0${currentStep.duration || 10}` : currentStep.duration || 10} {t('secondsLabel')}
                     </span>
                   </>
                 )}
@@ -926,7 +927,7 @@ export default function PracticeClient({ asana }) {
             </div>
 
             {/* Step Instruction */}
-            <div className="p-3.5 bg-card-bg rounded-lg border border-border-dark">
+            <div className="p-3.5 bg-card-bg rounded-lg border border-border-dark select-text">
               <span className="text-[10px] font-bold uppercase text-gray-500 tracking-wider block mb-1">
                 {t('stepHeader', { step: currentStepIndex + 1 })}
               </span>
@@ -936,12 +937,12 @@ export default function PracticeClient({ asana }) {
             </div>
 
             {/* Live Posture Feedback Box */}
-            <div>
+            <div className="select-text">
               {!isCalibrated ? (
                 <div className="p-3 bg-amber-500/10 border border-amber-500/30 rounded-lg text-xs text-amber-300 flex items-start space-x-2.5 animate-pulse">
                   <ShieldAlert className="w-4 h-4 flex-shrink-0 mt-0.5 text-amber-400" />
                   <div>
-                    <span className="font-bold block mb-0.5 uppercase tracking-wider text-[10px]">Positioning Required</span>
+                    <span className="font-bold block mb-0.5 uppercase tracking-wider text-[10px]">{t('positioningRequired')}</span>
                     <span>{t('calibStepBack')}</span>
                   </div>
                 </div>
@@ -949,7 +950,7 @@ export default function PracticeClient({ asana }) {
                 <div className="p-3 bg-blue-500/10 border border-blue-500/30 rounded-lg text-xs text-blue-300 flex items-start space-x-2.5">
                   <Pause className="w-4 h-4 flex-shrink-0 mt-0.5 text-blue-400" />
                   <div>
-                    <span className="font-bold block mb-0.5 uppercase tracking-wider text-[10px]">Practice Paused</span>
+                    <span className="font-bold block mb-0.5 uppercase tracking-wider text-[10px]">{t('practicePausedTitle')}</span>
                     <span>{t('correctPostureToResume')}</span>
                   </div>
                 </div>
@@ -957,7 +958,7 @@ export default function PracticeClient({ asana }) {
                 <div className="p-3 bg-red-500/15 border border-red-500/30 rounded-lg text-xs text-red-300 flex items-start space-x-2.5 animate-pulse">
                   <ShieldAlert className="w-4 h-4 flex-shrink-0 mt-0.5 text-red-400" />
                   <div>
-                    <span className="font-bold block mb-0.5 uppercase tracking-wider text-[10px]">Posture Correction Needed</span>
+                    <span className="font-bold block mb-0.5 uppercase tracking-wider text-[10px]">{t('postureCorrectionNeeded')}</span>
                     <span>{activeError}</span>
                   </div>
                 </div>
@@ -965,15 +966,15 @@ export default function PracticeClient({ asana }) {
                 <div className="p-3 bg-sky-500/10 border border-sky-500/30 rounded-lg text-xs text-sky-300 flex items-start space-x-2.5">
                   <Activity className="w-4 h-4 flex-shrink-0 mt-0.5 text-sky-400" />
                   <div>
-                    <span className="font-bold block mb-0.5 uppercase tracking-wider text-[10px]">Guided Timer</span>
-                    <span>Follow the step instruction while the timer runs. Automatic posture validation is not enabled for this step.</span>
+                    <span className="font-bold block mb-0.5 uppercase tracking-wider text-[10px]">{t('guidedTimerTitle')}</span>
+                    <span>{t('guidedTimerDesc')}</span>
                   </div>
                 </div>
               ) : (
                 <div className="p-3 bg-flow-green/15 border border-flow-green/30 rounded-lg text-xs text-emerald-300 flex items-start space-x-2.5">
                   <CheckCircle className="w-4 h-4 flex-shrink-0 mt-0.5 text-flow-green" />
                   <div>
-                    <span className="font-bold block mb-0.5 uppercase tracking-wider text-[10px]">Form Aligned</span>
+                    <span className="font-bold block mb-0.5 uppercase tracking-wider text-[10px]">{t('formAligned')}</span>
                     <span>{t('holdSteady')}</span>
                   </div>
                 </div>
@@ -1073,12 +1074,12 @@ export default function PracticeClient({ asana }) {
           <div className="border-t border-border-dark px-4 md:px-6 py-3 flex flex-wrap items-center justify-between gap-2 bg-panel flex-shrink-0">
             <div className="hidden sm:flex items-center space-x-4">
               <div className="text-xs">
-                <span className="text-gray-400">Current:</span>
+                <span className="text-gray-400">{t('currentLabel')}</span>
                 <span className="font-semibold text-white ml-1">{localizedAsana.name}</span>
               </div>
               <div className="w-px h-3.5 bg-gray-700"></div>
               <div className="text-xs flex items-center space-x-1.5">
-                <span className="text-gray-400">Step:</span>
+                <span className="text-gray-400">{t('stepLabel')}</span>
                 <span className="font-semibold text-white">{t('stepCount', { step: currentStepIndex + 1, total: steps.length })}</span>
                 <div className="flex space-x-1 ml-1">
                   {steps.map((_, i) => (

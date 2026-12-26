@@ -2,14 +2,18 @@
 
 import React, { useState } from 'react';
 import Link from 'next/link';
+import { usePathname } from 'next/navigation';
 import { Activity, LogIn, LogOut } from 'lucide-react';
 import { useLanguage } from '@/context/LanguageContext';
 import { useAuth } from '@/context/AuthContext';
+import { isNavPathActive } from '@/utils/uxHelpers';
 
 export default function Header({ cameraConnected = false, cameraActive = false }) {
+  const pathname = usePathname();
   const { language, setLanguage, t } = useLanguage();
   const { user, loading, isAuthenticated, signIn, signOut } = useAuth();
   const [signingIn, setSigningIn] = useState(false);
+  const isMyPracticeActive = isNavPathActive(pathname, '/');
 
   const handleSignIn = async () => {
     setSigningIn(true);
@@ -27,7 +31,12 @@ export default function Header({ cameraConnected = false, cameraActive = false }
         <nav className="hidden sm:flex items-center space-x-6 text-sm font-medium text-gray-400">
           <Link
             href="/"
-            className="text-white border-b-2 border-flow-green pb-0.5 hover:text-flow-green transition-colors"
+            aria-current={isMyPracticeActive ? 'page' : undefined}
+            className={`pb-0.5 transition-colors ${
+              isMyPracticeActive
+                ? 'text-white border-b-2 border-flow-green'
+                : 'text-gray-400 hover:text-white border-b-2 border-transparent'
+            }`}
           >
             {t('myPractice')}
           </Link>

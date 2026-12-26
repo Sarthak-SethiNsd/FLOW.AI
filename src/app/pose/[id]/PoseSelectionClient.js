@@ -6,10 +6,12 @@ import Header from '@/components/Header';
 import Chatbot from '@/components/Chatbot';
 import { Eye, ArrowLeft, Dumbbell } from 'lucide-react';
 import { useLanguage } from '@/context/LanguageContext';
+import { getPoseSubtitle } from '@/utils/uxHelpers';
 
 export default function PoseSelectionClient({ rawAsana }) {
   const { t, language, getLocalizedAsana } = useLanguage();
   const asana = getLocalizedAsana(rawAsana);
+  const poseSubtitle = getPoseSubtitle(asana, language);
 
   return (
     <div className="min-h-screen md:h-screen flex flex-col md:overflow-hidden bg-background text-foreground select-none">
@@ -35,15 +37,15 @@ export default function PoseSelectionClient({ rawAsana }) {
           </div>
 
           {/* Pose Header */}
-          <section className="text-center mb-10">
+          <section className="text-center mb-10 select-text">
             <h2 className="text-3xl font-extrabold tracking-tight text-white mb-1.5">
               {asana.name}
             </h2>
-            <p className="text-sm font-mono text-flow-green tracking-widest uppercase">
-              {language === 'hi'
-                ? <>{asana.name} &bull; {asana.sanskrit}</>
-                : <>{asana.name} &bull; {asana.english}</>}
-            </p>
+            {poseSubtitle && (
+              <p className="text-sm font-mono text-flow-green tracking-widest uppercase">
+                {poseSubtitle}
+              </p>
+            )}
           </section>
 
           {/* Cards */}

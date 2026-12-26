@@ -47,7 +47,7 @@ export default function AboutPage() {
             </div>
 
             {/* Content Cards */}
-            <div className="space-y-6">
+            <div className="space-y-6 select-text">
               
               {/* Card 1: Why Useful */}
               <div className="p-6 bg-panel border border-border-dark rounded-xl flex items-start space-x-4">
