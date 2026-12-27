@@ -4,10 +4,13 @@ import path from 'path';
 import { getAllAsanas, getAsanaById } from '@/utils/asanas';
 import { verifyBearerToken } from '@/lib/firebaseAdmin';
 import {
+  MAX_REQUEST_TOKEN_BUDGET,
   reserveQuotaAtomic,
   reconcileQuotaAtomic,
   markPendingReconciliationAtomic,
   rollbackReservationAtomic,
+  extractGroqUsageTokens,
+  resolveSettlementTokens,
 } from '@/lib/quota';
 import {
   MAX_COMPLETION_TOKENS,
@@ -292,26 +295,50 @@ export async function POST(request) {
       return NextResponse.json({ error: 'Inference request failed' }, { status: 502 });
     }
 
-    // Groq succeeded — from this point on, this reservation MUST NOT be rolled back.
+    // Groq returned HTTP 2xx — from this point on, this reservation MUST NOT be rolled back.
     groqSucceeded = true;
 
-    const data = await groqResponse.json();
-    const reply = data.choices?.[0]?.message?.content || 'No reply generated.';
-
-    // 5. Token Accounting: read actual token usage from Groq response
-    let actualTokens = 0;
-    if (data.usage) {
-      if (typeof data.usage.total_tokens === 'number') {
-        actualTokens = data.usage.total_tokens;
-      } else if (typeof data.usage.prompt_tokens === 'number' || typeof data.usage.completion_tokens === 'number') {
-        actualTokens = (data.usage.prompt_tokens || 0) + (data.usage.completion_tokens || 0);
-      }
+    // Parse response JSON safely. If parsing fails, settle conservatively rather than
+    // leaving the reservation in 'reserved' state or returning an uncharged request.
+    let data = null;
+    let bodyParseError = null;
+    try {
+      data = await groqResponse.json();
+    } catch (parseErr) {
+      bodyParseError = parseErr;
+      console.error('[groq-chat] Failed to parse Groq JSON response body:', {
+        uid,
+        reservationId,
+        error: parseErr?.message,
+      });
     }
 
-    // Conservative server fallback if Groq usage metadata is completely absent
-    if (!actualTokens || actualTokens <= 0) {
-      const totalChars = formattedMessages.reduce((sum, m) => sum + (m.content?.length || 0), 0) + reply.length;
-      actualTokens = Math.ceil(totalChars / 3.5);
+    const validData = data && typeof data === 'object' && !Array.isArray(data) ? data : null;
+    const rawReply = validData?.choices?.[0]?.message?.content;
+    const reply = typeof rawReply === 'string' && rawReply.length > 0
+      ? rawReply
+      : 'No reply generated.';
+
+    // 5. Token Accounting: extract validated usage from Groq response, or fall back
+    // conservatively to the reservation's held budget (MAX_REQUEST_TOKEN_BUDGET).
+    const extractedTokens = validData ? extractGroqUsageTokens(validData) : null;
+    const hasExactUsage = extractedTokens !== null;
+    const settlementReason = bodyParseError
+      ? 'malformed_response_body'
+      : !validData
+        ? 'invalid_response_payload'
+        : hasExactUsage
+          ? 'exact_usage'
+          : 'missing_usage_fallback';
+    const actualTokens = resolveSettlementTokens(extractedTokens, MAX_REQUEST_TOKEN_BUDGET);
+
+    if (!hasExactUsage && !bodyParseError) {
+      console.warn('[groq-chat] Missing or malformed Groq usage metadata; applying conservative fallback:', {
+        uid,
+        reservationId,
+        fallbackTokens: actualTokens,
+        settlementReason,
+      });
     }
 
     // 6. Post-Groq: IDEMPOTENT RECONCILIATION with bounded retry
@@ -326,16 +353,34 @@ export async function POST(request) {
         uid,
         reservationId,
         actualTokens,
+        settlementReason,
         error: reconcileResult.error?.message,
       });
-      // Attempt to record pending_reconciliation so the next quota transaction settles exact tokens
-      await markPendingReconciliationAtomic(uid, reservationId, actualTokens);
+      // Attempt to record pending_reconciliation so the next quota transaction settles tokens
+      const markedPending = await markPendingReconciliationAtomic(
+        uid,
+        reservationId,
+        actualTokens,
+        settlementReason
+      );
+      if (!markedPending) {
+        console.error('[groq-chat] Failed to mark reservation pending_reconciliation; leaving reserved for conservative stale settlement:', {
+          uid,
+          reservationId,
+          actualTokens,
+          settlementReason,
+        });
+      }
       updatedQuota = {
         remainingPercentage: reservationResult.remainingPercentage,
         windowExpiresAt: reservationResult.windowExpiresAt,
         hasActiveWindow: true,
         isLowQuota: reservationResult.isLowQuota,
       };
+    }
+
+    if (bodyParseError || !validData) {
+      return NextResponse.json({ error: 'Inference response could not be parsed' }, { status: 502 });
     }
 
     // Return reply + public quota state (percentage only, no raw token counts)
@@ -350,9 +395,18 @@ export async function POST(request) {
     });
   } catch (err) {
     console.error('API Server Error:', err);
-    if (uid && reservationId && !groqSucceeded && !reservationSettled) {
-      await rollbackReservationAtomic(uid, reservationId, isNewWindow);
-      reservationSettled = true;
+    if (uid && reservationId && !reservationSettled) {
+      if (!groqSucceeded) {
+        await rollbackReservationAtomic(uid, reservationId, isNewWindow);
+        reservationSettled = true;
+      } else {
+        await markPendingReconciliationAtomic(
+          uid,
+          reservationId,
+          MAX_REQUEST_TOKEN_BUDGET,
+          'post_success_unexpected_error'
+        );
+      }
     }
     return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });
   }
