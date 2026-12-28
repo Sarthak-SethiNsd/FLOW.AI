@@ -251,3 +251,41 @@ GROQ_API_KEY=          # ← paste your real key here (never commit)
 GROQ_MODEL=openai/gpt-oss-20b
 NEXT_PUBLIC_ENABLE_AI_ASSISTANT=true
 ```
+
+---
+
+## 🛡️ Firebase Admin SDK Setup (Server-Side)
+
+The chatbot API routes (`/api/groq-chat` and `/api/groq-chat/quota`) require the **Firebase Admin SDK** for cryptographic ID token verification (`firebase-admin/auth`) and authoritative Firestore quota tracking (`firebase-admin/firestore`).
+
+### Supported Credential Mechanisms
+
+Configure **one** of the following server-side options:
+
+| Option | Environment Variables | Notes |
+|---|---|---|
+| **Option 1: Single JSON variable** | `FIREBASE_SERVICE_ACCOUNT_KEY` | Full service-account JSON string containing `project_id`, `client_email`, and `private_key` |
+| **Option 2: Discrete variables** | `FIREBASE_ADMIN_CLIENT_EMAIL`, `FIREBASE_ADMIN_PRIVATE_KEY`, and optionally `FIREBASE_ADMIN_PROJECT_ID` | `FIREBASE_ADMIN_PROJECT_ID` falls back to `NEXT_PUBLIC_FIREBASE_PROJECT_ID` if omitted |
+
+> **Note:** `GOOGLE_APPLICATION_CREDENTIALS` and Application Default Credentials (ADC) are intentionally **not** used by `src/lib/firebaseAdmin.js` so runtime environments fail closed unless explicitly configured.
+
+### Local Configuration
+
+1. Open [Firebase Console](https://console.firebase.google.com/) → **Project Settings** → **Service accounts**.
+2. Click **Generate new private key** to download the service-account JSON file.
+3. Add Option 1 **or** Option 2 to `.env.local` (never commit `.env.local` or the downloaded JSON file — both are ignored by `.gitignore`).
+4. Verify readiness locally without printing any secret values:
+
+```bash
+node scripts/check-firebase-admin.mjs
+```
+
+### Vercel Configuration
+
+In **Vercel → Project Settings → Environment Variables**, configure **Option 1** or **Option 2** for the environments that serve the chatbot API (**Production** and, if testing chatbot APIs on previews, **Preview**). Redeploy after updating environment variables.
+
+### Security Rules
+
+- **Never** prefix Firebase Admin variables with `NEXT_PUBLIC_` — that would expose elevated server credentials to the browser.
+- **Never** commit `.env.local`, service-account JSON files, or private keys to Git.
+- **Never** expose credentials through any diagnostic API endpoint.
