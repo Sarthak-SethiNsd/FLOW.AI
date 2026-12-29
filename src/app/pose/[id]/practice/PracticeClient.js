@@ -672,18 +672,7 @@ export default function PracticeClient({ asana }) {
     };
   }, [poseState, isCalibrated, isPaused, isCompleted, clearHoldTimer]);
 
-  // Manual Controls
-  const handleRestart = () => {
-    isPausedRef.current = false;
-    setIsPaused(false);
-    setIsCompleted(false);
-    resetStepState(currentStep);
-    speakText(currentStep.voice_prompt, true);
-    if (cameraState !== 'active' && cameraState !== 'loading') {
-      initMediaPipe();
-    }
-  };
-
+  // Full Practice Session Restart (resets to Step 1 and reinitializes media lifecycle safely)
   const handleFullRestart = () => {
     clearHoldTimer();
     if (typeof window !== 'undefined' && window.speechSynthesis) {
@@ -691,6 +680,8 @@ export default function PracticeClient({ asana }) {
       isSpeakingRef.current = false;
     }
     setAudioState('idle');
+    setVisualState('playing');
+    setShowAltView(false);
     setIsCompleted(false);
     setIsPaused(false);
     isPausedRef.current = false;
@@ -698,6 +689,8 @@ export default function PracticeClient({ asana }) {
     isCalibratedRef.current = false;
     lastCalibrationProgressRef.current = 0;
     setCalibrationProgress(0);
+    currentStepIndexRef.current = 0;
+    currentStepRef.current = steps[0];
     resetStepState(steps[0]);
     setCurrentStepIndex(0);
     initMediaPipe();
@@ -772,122 +765,127 @@ export default function PracticeClient({ asana }) {
 
         {/* 1. ARENA: 50/50 DUAL VIEW (Desktop: Col 1, Row 1 | Mobile: Order 1) */}
         <div className="order-1 md:order-none md:col-start-1 md:row-start-1 p-3 sm:p-4 md:p-5 flex flex-col justify-center items-center relative bg-background overflow-hidden min-h-[350px] md:min-h-0">
-          <div className="relative w-full h-full max-w-4xl xl:max-w-5xl rounded-xl overflow-hidden bg-panel border border-[#30363d] flex flex-col md:flex-row shadow-2xl">
+          <div className="relative w-full h-full max-w-4xl xl:max-w-5xl rounded-xl overflow-hidden bg-panel border border-[#30363d] flex flex-col shadow-2xl">
 
-            {/* Left 50%: Live User Camera + MediaPipe Skeleton */}
-            <div className="w-full md:w-1/2 h-1/2 md:h-full relative bg-black border-b md:border-b-0 md:border-r border-border-dark overflow-hidden">
-              <video
-                ref={videoRef}
-                autoPlay
-                playsInline
-                muted
-                className="w-full h-full object-cover transform scale-x-[-1]"
-              />
-              <canvas
-                ref={canvasRef}
-                className="absolute inset-0 w-full h-full pointer-events-none z-10"
-              />
-              <div className="absolute top-3 left-3 z-20 bg-red-500/20 text-red-400 text-[10px] font-bold uppercase tracking-widest px-2.5 py-1 rounded border border-red-500/30 backdrop-blur-md flex items-center space-x-1.5">
-                <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-ping"></span>
-                <span>{t('liveCamera')}</span>
-              </div>
-              {cameraState === 'loading' && (
-                <div className="absolute inset-0 z-20 bg-black/80 backdrop-blur-sm flex flex-col items-center justify-center p-6 text-center space-y-3">
-                  <Activity className="w-7 h-7 text-flow-green animate-spin" />
-                  <p className="text-xs text-gray-200 font-medium">{t('cameraRequesting')}</p>
-                </div>
-              )}
-              {cameraState === 'error' && cameraError && (
-                <div className="absolute inset-0 z-30 bg-black/85 backdrop-blur-sm flex flex-col items-center justify-center p-6 text-center space-y-4">
-                  <ShieldAlert className="w-8 h-8 text-red-400" />
-                  <div className="max-w-xs space-y-1.5">
-                    <p className="text-xs font-bold uppercase tracking-wider text-red-300">{t('cameraOffline')}</p>
-                    <p className="text-xs text-gray-200 leading-relaxed">{t(getMediaErrorTranslationKey(cameraError.code))}</p>
-                  </div>
-                  {cameraError.retryable && (
-                    <button
-                      onClick={initMediaPipe}
-                      className="px-4 py-2 rounded-lg text-xs font-semibold bg-flow-green hover:bg-flow-green-hover text-white transition flex items-center gap-1.5"
-                    >
-                      <RotateCcw className="w-3.5 h-3.5" />
-                      <span>{t('retry')}</span>
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
-
-            {/* Right 50%: 2D Animated Target Pose Guide */}
-            <div className="w-full md:w-1/2 h-1/2 md:h-full relative bg-[#0d0821] overflow-hidden flex items-center justify-center p-4">
-              {ASANA_GUIDE_DATA[asana.id] ? (
-                <YogaSVG
-                  asanaId={asana.id}
-                  coords={ASANA_GUIDE_DATA[asana.id].steps[Math.min(currentStepIndex, ASANA_GUIDE_DATA[asana.id].steps.length - 1)]}
-                  showAltView={showAltView}
-                />
-              ) : (
-                <div className="text-gray-500 text-xs uppercase tracking-wider">{t('targetPoseGuide')}</div>
-              )}
-              <div className="absolute top-3 left-3 z-20 bg-flow-green/20 text-flow-green text-[10px] font-bold uppercase tracking-widest px-2.5 py-1 rounded border border-flow-green/30 backdrop-blur-md">
-                ● {t('targetPoseGuide')}
-              </div>
-            </div>
-
-            {/* Gradient overlay */}
-            <div className="absolute inset-0 bg-gradient-to-b from-black/20 via-transparent to-black/60 z-10 pointer-events-none"></div>
-
-            {/* Top right: Mode badge + Exit */}
-            <div className="absolute top-3 right-3 z-20 flex items-center gap-2">
-              <div className="bg-red-500/20 text-red-400 text-[10px] font-bold uppercase tracking-widest px-2.5 py-1 rounded border border-red-500/30 backdrop-blur-md">
+            {/* Top bar: Mode badge + Exit (non-overlapping at all viewport widths) */}
+            <div className="relative z-20 flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-[#161b22] border-b border-border-dark flex-shrink-0">
+              <div className="bg-red-500/20 text-red-400 text-[10px] font-bold uppercase tracking-widest px-2.5 py-1 rounded border border-red-500/30 whitespace-nowrap">
                 {t('practiceModeTitle')}
               </div>
               <Link
                 href={`/pose/${asana.id}`}
-                className="bg-card-bg/85 hover:bg-card-bg border border-border-dark text-xs text-gray-300 font-semibold px-2.5 py-1 rounded transition flex items-center space-x-1 backdrop-blur-md"
+                className="bg-card-bg/85 hover:bg-card-bg border border-border-dark text-xs text-gray-300 font-semibold px-2.5 py-1 rounded transition flex items-center space-x-1 whitespace-nowrap"
               >
                 <ArrowLeft className="w-3.5 h-3.5" />
                 <span>{t('exitPractice')}</span>
               </Link>
             </div>
 
-            {/* Caption overlay */}
-            <div className="absolute bottom-20 left-1/2 transform -translate-x-1/2 z-20 w-3/4 max-w-xl bg-black/75 backdrop-blur-md px-5 py-2.5 rounded-xl border border-border-dark flex items-center justify-center space-x-3 text-center shadow-xl">
-              <span className="relative flex h-2 w-2 flex-shrink-0">
-                <span className={`animate-ping absolute inline-flex h-full w-full rounded-full ${poseState === 'correct' ? 'bg-flow-green' : poseState === 'unvalidated' ? 'bg-sky-400' : 'bg-yellow-500'} opacity-75`}></span>
-                <span className={`relative inline-flex rounded-full h-2 w-2 ${poseState === 'correct' ? 'bg-flow-green' : poseState === 'unvalidated' ? 'bg-sky-400' : 'bg-yellow-500'}`}></span>
-              </span>
-              <p className="leading-relaxed font-sans text-xs text-white">&quot;{captionText}&quot;</p>
-            </div>
+            {/* Dual View Container */}
+            <div className="relative flex-1 min-h-0 flex flex-col md:flex-row">
 
-            {/* Bottom HUD: Progress bar + Hold timer */}
-            <div className="absolute bottom-4 left-1/2 transform -translate-x-1/2 z-20 w-2/3 text-center">
-              <p className="text-xs uppercase tracking-widest text-gray-400 mb-1.5 font-semibold">
-                {t('stepCount', { step: currentStepIndex + 1, total: steps.length })}
-              </p>
-              <div className="w-full bg-gray-800/80 h-2 rounded-full overflow-hidden mb-2 border border-gray-700 backdrop-blur-sm">
-                <div
-                  className={`h-full rounded-full transition-all duration-300 ${poseState === 'correct' ? 'bg-gradient-to-r from-flow-green to-emerald-400 shadow-[0_0_12px_#2ea44f]' : poseState === 'unvalidated' ? 'bg-sky-400' : 'bg-yellow-500'}`}
-                  style={{ width: `${(holdTime / (currentStep.duration || 10)) * 100}%` }}
-                ></div>
-              </div>
-              <div className="flex items-center justify-center space-x-2 bg-black/60 px-3.5 py-1 rounded-full backdrop-blur-md inline-flex border border-white/10">
-                {!isCalibrated ? (
-                  <span className="text-red-400 animate-pulse font-medium text-xs">
-                    {t('calibrationLabel')} {calibrationProgress}%
-                  </span>
-                ) : isPaused ? (
-                  <span className="text-blue-400 font-medium text-xs">{t('timerPaused')}</span>
-                ) : (
-                  <>
-                    <Activity className={`w-3.5 h-3.5 ${poseState === 'correct' ? 'text-flow-green animate-spin' : 'text-yellow-500 animate-pulse'}`} />
-                    <span className="font-mono text-white text-xs font-medium">
-                      {t('holdLabel')} <b className={poseState === 'correct' ? 'text-flow-green' : 'text-yellow-500'}>
-                        00:{holdTime < 10 ? `0${holdTime}` : holdTime}
-                      </b> / 00:{(currentStep.duration || 10) < 10 ? `0${currentStep.duration || 10}` : currentStep.duration || 10} {t('secondsLabel')}
-                    </span>
-                  </>
+              {/* Left 50%: Live User Camera + MediaPipe Skeleton */}
+              <div className="w-full md:w-1/2 h-1/2 md:h-full relative bg-black border-b md:border-b-0 md:border-r border-border-dark overflow-hidden">
+                <video
+                  ref={videoRef}
+                  autoPlay
+                  playsInline
+                  muted
+                  className="w-full h-full object-cover transform scale-x-[-1]"
+                />
+                <canvas
+                  ref={canvasRef}
+                  className="absolute inset-0 w-full h-full pointer-events-none z-10"
+                />
+                <div className="absolute top-3 left-3 z-20 bg-red-500/20 text-red-400 text-[10px] font-bold uppercase tracking-widest px-2.5 py-1 rounded border border-red-500/30 backdrop-blur-md flex items-center space-x-1.5 max-w-[calc(100%-1.5rem)]">
+                  <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-ping flex-shrink-0"></span>
+                  <span className="truncate">{t('liveCamera')}</span>
+                </div>
+                {cameraState === 'loading' && (
+                  <div className="absolute inset-0 z-20 bg-black/80 backdrop-blur-sm flex flex-col items-center justify-center p-6 text-center space-y-3">
+                    <Activity className="w-7 h-7 text-flow-green animate-spin" />
+                    <p className="text-xs text-gray-200 font-medium">{t('cameraRequesting')}</p>
+                  </div>
+                )}
+                {cameraState === 'error' && cameraError && (
+                  <div className="absolute inset-0 z-30 bg-black/85 backdrop-blur-sm flex flex-col items-center justify-center p-6 text-center space-y-4">
+                    <ShieldAlert className="w-8 h-8 text-red-400" />
+                    <div className="max-w-xs space-y-1.5">
+                      <p className="text-xs font-bold uppercase tracking-wider text-red-300">{t('cameraOffline')}</p>
+                      <p className="text-xs text-gray-200 leading-relaxed">{t(getMediaErrorTranslationKey(cameraError.code))}</p>
+                    </div>
+                    {cameraError.retryable && (
+                      <button
+                        onClick={initMediaPipe}
+                        className="px-4 py-2 rounded-lg text-xs font-semibold bg-flow-green hover:bg-flow-green-hover text-white transition flex items-center gap-1.5"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>{t('retry')}</span>
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
+
+              {/* Right 50%: 2D Animated Target Pose Guide */}
+              <div className="w-full md:w-1/2 h-1/2 md:h-full relative bg-[#0d0821] overflow-hidden flex items-center justify-center p-4">
+                {ASANA_GUIDE_DATA[asana.id] ? (
+                  <YogaSVG
+                    asanaId={asana.id}
+                    coords={ASANA_GUIDE_DATA[asana.id].steps[Math.min(currentStepIndex, ASANA_GUIDE_DATA[asana.id].steps.length - 1)]}
+                    showAltView={showAltView}
+                  />
+                ) : (
+                  <div className="text-gray-500 text-xs uppercase tracking-wider">{t('targetPoseGuide')}</div>
+                )}
+                <div className="absolute top-3 left-3 z-20 bg-flow-green/20 text-flow-green text-[10px] font-bold uppercase tracking-widest px-2.5 py-1 rounded border border-flow-green/30 backdrop-blur-md max-w-[calc(100%-1.5rem)] truncate">
+                  ● {t('targetPoseGuide')}
+                </div>
+              </div>
+
+              {/* Gradient overlay */}
+              <div className="absolute inset-0 bg-gradient-to-b from-black/20 via-transparent to-black/60 z-10 pointer-events-none"></div>
+
+              {/* Caption overlay */}
+              <div className="absolute bottom-20 left-1/2 transform -translate-x-1/2 z-20 w-3/4 max-w-xl bg-black/75 backdrop-blur-md px-5 py-2.5 rounded-xl border border-border-dark flex items-center justify-center space-x-3 text-center shadow-xl">
+                <span className="relative flex h-2 w-2 flex-shrink-0">
+                  <span className={`animate-ping absolute inline-flex h-full w-full rounded-full ${poseState === 'correct' ? 'bg-flow-green' : poseState === 'unvalidated' ? 'bg-sky-400' : 'bg-yellow-500'} opacity-75`}></span>
+                  <span className={`relative inline-flex rounded-full h-2 w-2 ${poseState === 'correct' ? 'bg-flow-green' : poseState === 'unvalidated' ? 'bg-sky-400' : 'bg-yellow-500'}`}></span>
+                </span>
+                <p className="leading-relaxed font-sans text-xs text-white">&quot;{captionText}&quot;</p>
+              </div>
+
+              {/* Bottom HUD: Progress bar + Hold timer */}
+              <div className="absolute bottom-4 left-1/2 transform -translate-x-1/2 z-20 w-2/3 text-center">
+                <p className="text-xs uppercase tracking-widest text-gray-400 mb-1.5 font-semibold">
+                  {t('stepCount', { step: currentStepIndex + 1, total: steps.length })}
+                </p>
+                <div className="w-full bg-gray-800/80 h-2 rounded-full overflow-hidden mb-2 border border-gray-700 backdrop-blur-sm">
+                  <div
+                    className={`h-full rounded-full transition-all duration-300 ${poseState === 'correct' ? 'bg-gradient-to-r from-flow-green to-emerald-400 shadow-[0_0_12px_#2ea44f]' : poseState === 'unvalidated' ? 'bg-sky-400' : 'bg-yellow-500'}`}
+                    style={{ width: `${(holdTime / (currentStep.duration || 10)) * 100}%` }}
+                  ></div>
+                </div>
+                <div className="flex items-center justify-center space-x-2 bg-black/60 px-3.5 py-1 rounded-full backdrop-blur-md inline-flex border border-white/10">
+                  {!isCalibrated ? (
+                    <span className="text-red-400 animate-pulse font-medium text-xs">
+                      {t('calibrationLabel')} {calibrationProgress}%
+                    </span>
+                  ) : isPaused ? (
+                    <span className="text-blue-400 font-medium text-xs">{t('timerPaused')}</span>
+                  ) : (
+                    <>
+                      <Activity className={`w-3.5 h-3.5 ${poseState === 'correct' ? 'text-flow-green animate-spin' : 'text-yellow-500 animate-pulse'}`} />
+                      <span className="font-mono text-white text-xs font-medium">
+                        {t('holdLabel')} <b className={poseState === 'correct' ? 'text-flow-green' : 'text-yellow-500'}>
+                          00:{holdTime < 10 ? `0${holdTime}` : holdTime}
+                        </b> / 00:{(currentStep.duration || 10) < 10 ? `0${currentStep.duration || 10}` : currentStep.duration || 10} {t('secondsLabel')}
+                      </span>
+                    </>
+                  )}
+                </div>
+              </div>
+
             </div>
 
           </div>
@@ -1103,7 +1101,7 @@ export default function PracticeClient({ asana }) {
               </button>
 
               <button
-                onClick={handleRestart}
+                onClick={handleFullRestart}
                 className="px-4 py-1.5 rounded-lg text-xs font-semibold bg-[#21262d] hover:bg-[#30363d] text-gray-200 border border-[#30363d] transition flex items-center space-x-1.5"
               >
                 <RotateCcw className="w-3.5 h-3.5" />

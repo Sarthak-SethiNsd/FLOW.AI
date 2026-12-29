@@ -149,3 +149,65 @@ test('instructions and workspace chatbot are selectable and Clear Chat is wired'
   assert.match(errSrc, /^'use client';/);
   assert.doesNotMatch(errSrc, /error\.stack|error\.message/);
 });
+
+// ---------------------------------------------------------------------------
+// 7. Phase 9 Defect Regression Tests (DEF-001, DEF-002, DEF-003)
+// ---------------------------------------------------------------------------
+test('DEF-002: Hindi About page heading uses correct natural Hindi wording', () => {
+  assert.equal(UI_TRANSLATIONS.en.aboutTitle, 'About FLOW.AI');
+  assert.equal(UI_TRANSLATIONS.hi.aboutTitle, 'FLOW.AI के बारे में');
+  assert.equal(UI_TRANSLATIONS.hi.aboutCardTitle, 'FLOW.AI के बारे में');
+});
+
+test('DEF-001: Restart Practice triggers full session reset to Step 1 and clears runtime state', () => {
+  const practiceSrc = fs.readFileSync(
+    path.join(ROOT, 'src/app/pose/[id]/practice/PracticeClient.js'),
+    'utf8'
+  );
+
+  // Every button labeled with restartPractice must call handleFullRestart
+  const restartButtonMatches = practiceSrc.match(
+    /<button[\s\S]*?onClick=\{([^}]+)\}[\s\S]*?t\('restartPractice'\)[\s\S]*?<\/button>/g
+  ) || [];
+  assert.ok(restartButtonMatches.length >= 2, 'Expected modal and footer Restart Practice buttons');
+  for (const btn of restartButtonMatches) {
+    assert.match(btn, /onClick=\{handleFullRestart\}/);
+  }
+
+  // handleFullRestart must clear timers, cancel speech, reset calibration/step/pose refs, and reinit media safely
+  const fnMatch = practiceSrc.match(/const handleFullRestart = \(\) => \{([\s\S]*?)\n  \};/);
+  assert.ok(fnMatch, 'Expected handleFullRestart function in PracticeClient.js');
+  const fnBody = fnMatch[1];
+  assert.match(fnBody, /clearHoldTimer\(\)/);
+  assert.match(fnBody, /window\.speechSynthesis\.cancel\(\)/);
+  assert.match(fnBody, /setAudioState\('idle'\)/);
+  assert.match(fnBody, /setVisualState\('playing'\)/);
+  assert.match(fnBody, /setShowAltView\(false\)/);
+  assert.match(fnBody, /setIsCompleted\(false\)/);
+  assert.match(fnBody, /setIsPaused\(false\)/);
+  assert.match(fnBody, /setIsCalibrated\(false\)/);
+  assert.match(fnBody, /setCalibrationProgress\(0\)/);
+  assert.match(fnBody, /currentStepIndexRef\.current = 0/);
+  assert.match(fnBody, /currentStepRef\.current = steps\[0\]/);
+  assert.match(fnBody, /resetStepState\(steps\[0\]\)/);
+  assert.match(fnBody, /setCurrentStepIndex\(0\)/);
+  assert.match(fnBody, /initMediaPipe\(\)/);
+});
+
+test('DEF-003: Practice Mode badge bar is laid out above dual view to prevent overlap', () => {
+  const practiceSrc = fs.readFileSync(
+    path.join(ROOT, 'src/app/pose/[id]/practice/PracticeClient.js'),
+    'utf8'
+  );
+
+  // Top bar holding PRACTICE MODE and Exit Practice must be in normal flex flow, not absolute-positioned over the right pane
+  assert.match(
+    practiceSrc,
+    /relative z-20 flex flex-wrap items-center justify-between gap-2[\s\S]*?t\('practiceModeTitle'\)[\s\S]*?t\('exitPractice'\)/
+  );
+  // Target Pose Guide badge stays inside the right pane below the top bar with width capping
+  assert.match(
+    practiceSrc,
+    /max-w-\[calc\(100%-1\.5rem\)\] truncate[\s\S]*?t\('targetPoseGuide'\)/
+  );
+});
