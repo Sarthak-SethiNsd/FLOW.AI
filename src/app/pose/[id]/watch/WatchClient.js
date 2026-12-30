@@ -407,8 +407,9 @@ export default function WatchClient({ asana }) {
                 {steps.map((_, idx) => (
                   <React.Fragment key={idx}>
                     <button
+                      type="button"
                       onClick={() => selectStep(idx)}
-                      className="flex flex-col items-center flex-1 focus:outline-none group"
+                      className="flex flex-col items-center flex-1 rounded-md py-1 focus:outline-none focus-visible:ring-2 focus-visible:ring-flow-green focus-visible:ring-offset-2 focus-visible:ring-offset-panel group"
                     >
                       <div
                         className={`w-2.5 h-2.5 rounded-full transition-all duration-300 ${

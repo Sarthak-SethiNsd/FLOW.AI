@@ -47,7 +47,7 @@
       "type": "hold",
       "instruction": "Inhale deeply, reach the crown of your head toward the ceiling, and feel your entire spine lengthen.",
       "duration": 10,
-      "voice_prompt": "Take a slow, deep breath in through your nose. Rise up onto your toes, lifting your heels off the mat. Lift the top of your head upward toward the ceiling to lengthen your back. Keep your shoulders down and your chest open. Balance your weight evenly on the front of both feet.",
+      "voice_prompt": "Take a slow, deep breath in through your nose. Keep both feet flat and firmly grounded on the mat. Lift the top of your head upward toward the ceiling to lengthen your entire spine. Keep your shoulders down and your chest open. Distribute your weight evenly across both feet.",
       "video_start": 30,
       "video_end": 40,
       "isHoldStep": true
@@ -57,7 +57,7 @@
       "type": "hold",
       "instruction": "Hold Mountain Pose. Breathe steadily and feel the strength and stillness of being rooted like a mountain.",
       "duration": 12,
-      "voice_prompt": "Hold this raised position and breathe steadily. Keep your heels lifted off the floor and your toes gripping the mat. Keep your leg muscles tight and your lower belly pulled in. Keep your eyes focused straight ahead to keep your balance. Notice the effort it takes to stay perfectly still.",
+      "voice_prompt": "Hold Mountain Pose and breathe steadily. Keep both feet flat and rooted into the floor, pressing evenly through all four corners of each foot. Keep your leg muscles engaged and your lower belly gently pulled in. Keep your eyes focused straight ahead to stay balanced. Feel the strength and stillness of being rooted like a mountain.",
       "video_start": 40,
       "video_end": 52,
       "isHoldStep": true
@@ -67,7 +67,7 @@
       "type": "hold",
       "instruction": "Exhale, soften your muscles, and return to a relaxed standing position. Notice how your posture has changed.",
       "duration": 8,
-      "voice_prompt": "Slowly breathe out and lower your heels back down flat onto the mat. Release the tension in your leg and belly muscles. Let your arms hang loosely and stand in a relaxed position. Well done. You have completed Tadasana.",
+      "voice_prompt": "Slowly breathe out and soften your posture, keeping your feet resting comfortably on the mat. Release the tension in your leg and belly muscles. Let your arms hang loosely and stand in a relaxed position. Well done. You have completed Tadasana.",
       "video_start": 52,
       "video_end": 60,
       "isHoldStep": false

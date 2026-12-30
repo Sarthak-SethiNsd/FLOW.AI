@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { UI_TRANSLATIONS } from '../src/locales/translations.js';
+import { POSE_TRANSLATIONS } from '../src/locales/poseTranslations.js';
 import {
   isNavPathActive,
   getPoseSubtitle,
@@ -210,4 +211,76 @@ test('DEF-003: Practice Mode badge bar is laid out above dual view to prevent ov
     practiceSrc,
     /max-w-\[calc\(100%-1\.5rem\)\] truncate[\s\S]*?t\('targetPoseGuide'\)/
   );
+});
+
+// ---------------------------------------------------------------------------
+// 8. Phase 11 Independent Audit Defect Regression Tests (DEF-001, DEF-002)
+// ---------------------------------------------------------------------------
+test('Phase 11 DEF-001: Tadasana EN and HI spoken cues are grounded and consistent with written instructions', () => {
+  const tadasanaEn = JSON.parse(
+    fs.readFileSync(path.join(ROOT, 'public/asanas/tadasana/config.json'), 'utf8')
+  );
+  const tadasanaHi = POSE_TRANSLATIONS.tadasana;
+
+  assert.ok(tadasanaHi, 'Expected Hindi translation entry for tadasana');
+  assert.equal(tadasanaEn.steps.length, tadasanaHi.steps.length);
+  assert.equal(tadasanaEn.steps.length, 6);
+
+  // Step 2 must preserve legitimate anatomical grounding cues mentioning toes and heels
+  assert.match(tadasanaEn.steps[1].voice_prompt, /big toes/i);
+  assert.match(tadasanaEn.steps[1].voice_prompt, /heels/i);
+  assert.match(tadasanaHi.steps[1].voice_prompt, /अंगूठे/);
+  assert.match(tadasanaHi.steps[1].voice_prompt, /एड़ियों/);
+
+  // Steps 4, 5, and 6 must not contain contradictory heel-raising or toe-balancing cues
+  const forbiddenEn = [
+    /rise up onto your toes/i,
+    /lifting your heels/i,
+    /heels lifted/i,
+    /raised position/i,
+    /front of both feet/i,
+    /toes gripping/i,
+    /lower your heels back down/i,
+  ];
+  const forbiddenHi = [
+    /उंगलियों पर ऊपर उठें/,
+    /एड़ियों को चटाई से उठाएं/,
+    /उठी हुई स्थिति/,
+    /एड़ियों को फर्श से ऊपर/,
+    /पैरों के सामने अपने वजन/,
+    /एड़ियों को वापस चटाई पर/,
+  ];
+
+  for (const idx of [3, 4, 5]) {
+    const enPrompt = tadasanaEn.steps[idx].voice_prompt;
+    const hiPrompt = tadasanaHi.steps[idx].voice_prompt;
+    for (const pattern of forbiddenEn) {
+      assert.doesNotMatch(enPrompt, pattern, `Unexpected EN cue in step ${idx + 1}: ${pattern}`);
+    }
+    for (const pattern of forbiddenHi) {
+      assert.doesNotMatch(hiPrompt, pattern, `Unexpected HI cue in step ${idx + 1}: ${pattern}`);
+    }
+  }
+
+  // Steps 4 and 5 must affirm keeping both feet flat / grounded in both EN and HI
+  assert.match(tadasanaEn.steps[3].voice_prompt, /both feet flat/i);
+  assert.match(tadasanaEn.steps[4].voice_prompt, /both feet flat/i);
+  assert.match(tadasanaHi.steps[3].voice_prompt, /दोनों पैरों को चटाई पर समतल/);
+  assert.match(tadasanaHi.steps[4].voice_prompt, /दोनों पैरों को समतल/);
+});
+
+test('Phase 11 DEF-002: Watch Mode step selector buttons expose visible focus-visible indicator', () => {
+  const watchSrc = fs.readFileSync(
+    path.join(ROOT, 'src/app/pose/[id]/watch/WatchClient.js'),
+    'utf8'
+  );
+
+  // Every button using focus:outline-none must provide a visible focus-visible ring replacement
+  const outlineNoneButtons = watchSrc.match(/<button[\s\S]*?focus:outline-none[\s\S]*?>/g) || [];
+  assert.ok(outlineNoneButtons.length >= 1, 'Expected step selector button in WatchClient.js');
+  for (const btn of outlineNoneButtons) {
+    assert.match(btn, /focus-visible:ring-2/);
+    assert.match(btn, /focus-visible:ring-flow-green/);
+    assert.match(btn, /focus-visible:ring-offset-2/);
+  }
 });
