@@ -22,11 +22,11 @@ export default function Header({ cameraConnected = false, cameraActive = false }
   };
 
   return (
-    <header className="flex items-center justify-between px-4 md:px-8 py-3.5 bg-[#161b22] border-b border-[#30363d] select-none">
-      <div className="flex items-center space-x-6 md:space-x-10">
-        <Link href="/" className="flex items-center space-x-2 hover:opacity-90 transition">
-          <Activity className="w-5 h-5 text-flow-green animate-pulse" />
-          <span className="font-bold text-white tracking-wide text-lg">{t('brandName')}</span>
+    <header className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3 sm:px-4 md:px-8 py-3 md:py-3.5 bg-[#161b22] border-b border-[#30363d] select-none w-full min-w-0">
+      <div className="flex items-center space-x-4 md:space-x-10 min-w-0">
+        <Link href="/" className="flex items-center space-x-2 hover:opacity-90 transition flex-shrink-0">
+          <Activity className="w-5 h-5 text-flow-green animate-pulse flex-shrink-0" />
+          <span className="font-bold text-white tracking-wide text-lg whitespace-nowrap">{t('brandName')}</span>
         </Link>
         <nav className="hidden sm:flex items-center space-x-6 text-sm font-medium text-gray-400">
           <Link
@@ -43,9 +43,9 @@ export default function Header({ cameraConnected = false, cameraActive = false }
         </nav>
       </div>
 
-      <div className="flex items-center space-x-3">
+      <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-shrink-0">
         {/* Language Selector: English | हिन्दी */}
-        <div className="flex items-center space-x-1 bg-[#21262d] px-2.5 py-1 rounded-full border border-[#30363d] text-xs font-semibold select-none">
+        <div className="flex items-center space-x-1 bg-[#21262d] px-2 sm:px-2.5 py-1 rounded-full border border-[#30363d] text-xs font-semibold select-none flex-shrink-0">
           <button
             onClick={() => setLanguage('en')}
             className={`px-2 py-0.5 rounded-full transition-all ${
@@ -119,8 +119,12 @@ export default function Header({ cameraConnected = false, cameraActive = false }
 
         {/* Camera Status Indicator */}
         {cameraActive ? (
-          <div className="flex items-center space-x-2 bg-[#21262d] px-3 py-1.5 rounded-full border border-[#30363d]">
-            <span className="relative flex h-2 w-2">
+          <div
+            className="flex items-center space-x-2 bg-[#21262d] px-2.5 sm:px-3 py-1.5 rounded-full border border-[#30363d] flex-shrink-0 whitespace-nowrap"
+            title={cameraConnected ? t('cameraConnected') : t('cameraDenied')}
+            aria-label={cameraConnected ? t('cameraConnected') : t('cameraDenied')}
+          >
+            <span className="relative flex h-2 w-2 flex-shrink-0">
               <span className={`animate-ping absolute inline-flex h-full w-full rounded-full ${cameraConnected ? 'bg-flow-green' : 'bg-red-500'} opacity-75`}></span>
               <span className={`relative inline-flex rounded-full h-2 w-2 ${cameraConnected ? 'bg-flow-green' : 'bg-red-500'}`}></span>
             </span>
@@ -129,7 +133,7 @@ export default function Header({ cameraConnected = false, cameraActive = false }
             </span>
           </div>
         ) : (
-          <span className="text-xs bg-[#21262d] px-3 py-1.5 rounded-full border border-[#30363d] text-gray-400 hidden sm:inline">
+          <span className="text-xs bg-[#21262d] px-3 py-1.5 rounded-full border border-[#30363d] text-gray-400 hidden sm:inline flex-shrink-0 whitespace-nowrap">
             {t('cameraOff')}
           </span>
         )}

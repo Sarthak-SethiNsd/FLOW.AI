@@ -727,7 +727,7 @@ export default function PracticeClient({ asana }) {
         : currentStep.voice_prompt;
 
   return (
-    <div className="min-h-screen md:h-screen flex flex-col md:overflow-hidden bg-background text-foreground select-none relative">
+    <div className="min-h-screen md:h-screen w-full max-w-full overflow-x-hidden flex flex-col md:overflow-hidden bg-background text-foreground select-none relative">
 
       <Header cameraActive={true} cameraConnected={cameraConnected} />
 
@@ -764,8 +764,8 @@ export default function PracticeClient({ asana }) {
       <main className="flex-1 grid grid-cols-1 md:grid-cols-[1fr_24rem] lg:grid-cols-[1fr_26rem] xl:grid-cols-[1fr_28rem] md:grid-rows-[1fr_auto] overflow-y-auto md:overflow-hidden min-h-0 w-full">
 
         {/* 1. ARENA: 50/50 DUAL VIEW (Desktop: Col 1, Row 1 | Mobile: Order 1) */}
-        <div className="order-1 md:order-none md:col-start-1 md:row-start-1 p-3 sm:p-4 md:p-5 flex flex-col justify-center items-center relative bg-background overflow-hidden min-h-[350px] md:min-h-0">
-          <div className="relative w-full h-full max-w-4xl xl:max-w-5xl rounded-xl overflow-hidden bg-panel border border-[#30363d] flex flex-col shadow-2xl">
+        <div className="order-1 md:order-none md:col-start-1 md:row-start-1 p-3 sm:p-4 md:p-5 flex flex-col justify-center items-center relative bg-background overflow-hidden min-h-[420px] md:min-h-0 w-full min-w-0">
+          <div className="relative w-full h-full min-w-0 max-w-4xl xl:max-w-5xl rounded-xl overflow-hidden bg-panel border border-[#30363d] flex flex-col shadow-2xl">
 
             {/* Top bar: Mode badge + Exit (non-overlapping at all viewport widths) */}
             <div className="relative z-20 flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-[#161b22] border-b border-border-dark flex-shrink-0">
@@ -782,10 +782,10 @@ export default function PracticeClient({ asana }) {
             </div>
 
             {/* Dual View Container */}
-            <div className="relative flex-1 min-h-0 flex flex-col md:flex-row">
+            <div className="relative flex-1 min-h-0 min-w-0 w-full flex flex-col md:flex-row">
 
               {/* Left 50%: Live User Camera + MediaPipe Skeleton */}
-              <div className="w-full md:w-1/2 h-1/2 md:h-full relative bg-black border-b md:border-b-0 md:border-r border-border-dark overflow-hidden">
+              <div className="w-full min-w-0 md:w-1/2 min-h-[220px] md:min-h-0 h-1/2 md:h-full relative bg-black border-b md:border-b-0 md:border-r border-border-dark overflow-hidden">
                 <video
                   ref={videoRef}
                   autoPlay
@@ -828,7 +828,7 @@ export default function PracticeClient({ asana }) {
               </div>
 
               {/* Right 50%: 2D Animated Target Pose Guide */}
-              <div className="w-full md:w-1/2 h-1/2 md:h-full relative bg-[#0d0821] overflow-hidden flex items-center justify-center p-4">
+              <div className="w-full min-w-0 md:w-1/2 min-h-[260px] md:min-h-0 h-1/2 md:h-full relative bg-[#0d0821] overflow-hidden flex items-center justify-center p-4 pb-36 md:pb-4">
                 {ASANA_GUIDE_DATA[asana.id] ? (
                   <YogaSVG
                     asanaId={asana.id}
@@ -846,43 +846,46 @@ export default function PracticeClient({ asana }) {
               {/* Gradient overlay */}
               <div className="absolute inset-0 bg-gradient-to-b from-black/20 via-transparent to-black/60 z-10 pointer-events-none"></div>
 
-              {/* Caption overlay */}
-              <div className="absolute bottom-20 left-1/2 transform -translate-x-1/2 z-20 w-3/4 max-w-xl bg-black/75 backdrop-blur-md px-5 py-2.5 rounded-xl border border-border-dark flex items-center justify-center space-x-3 text-center shadow-xl">
-                <span className="relative flex h-2 w-2 flex-shrink-0">
-                  <span className={`animate-ping absolute inline-flex h-full w-full rounded-full ${poseState === 'correct' ? 'bg-flow-green' : poseState === 'unvalidated' ? 'bg-sky-400' : 'bg-yellow-500'} opacity-75`}></span>
-                  <span className={`relative inline-flex rounded-full h-2 w-2 ${poseState === 'correct' ? 'bg-flow-green' : poseState === 'unvalidated' ? 'bg-sky-400' : 'bg-yellow-500'}`}></span>
-                </span>
-                <p className="leading-relaxed font-sans text-xs text-white">&quot;{captionText}&quot;</p>
-              </div>
-
-              {/* Bottom HUD: Progress bar + Hold timer */}
-              <div className="absolute bottom-4 left-1/2 transform -translate-x-1/2 z-20 w-2/3 text-center">
-                <p className="text-xs uppercase tracking-widest text-gray-400 mb-1.5 font-semibold">
-                  {t('stepCount', { step: currentStepIndex + 1, total: steps.length })}
-                </p>
-                <div className="w-full bg-gray-800/80 h-2 rounded-full overflow-hidden mb-2 border border-gray-700 backdrop-blur-sm">
-                  <div
-                    className={`h-full rounded-full transition-all duration-300 ${poseState === 'correct' ? 'bg-gradient-to-r from-flow-green to-emerald-400 shadow-[0_0_12px_#2ea44f]' : poseState === 'unvalidated' ? 'bg-sky-400' : 'bg-yellow-500'}`}
-                    style={{ width: `${(holdTime / (currentStep.duration || 10)) * 100}%` }}
-                  ></div>
+              {/* Stacked Overlay HUD: Caption + Progress bar + Hold timer (prevents overlap at narrow viewports) */}
+              <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 w-[calc(100%-1.5rem)] max-w-xl flex flex-col items-center gap-2.5 pointer-events-none">
+                {/* Caption overlay */}
+                <div className="w-full max-w-xl bg-black/75 backdrop-blur-md px-4 py-2 rounded-xl border border-border-dark flex items-center justify-center space-x-2.5 text-center shadow-xl">
+                  <span className="relative flex h-2 w-2 flex-shrink-0">
+                    <span className={`animate-ping absolute inline-flex h-full w-full rounded-full ${poseState === 'correct' ? 'bg-flow-green' : poseState === 'unvalidated' ? 'bg-sky-400' : 'bg-yellow-500'} opacity-75`}></span>
+                    <span className={`relative inline-flex rounded-full h-2 w-2 ${poseState === 'correct' ? 'bg-flow-green' : poseState === 'unvalidated' ? 'bg-sky-400' : 'bg-yellow-500'}`}></span>
+                  </span>
+                  <p className="leading-relaxed font-sans text-xs text-white line-clamp-2">&quot;{captionText}&quot;</p>
                 </div>
-                <div className="flex items-center justify-center space-x-2 bg-black/60 px-3.5 py-1 rounded-full backdrop-blur-md inline-flex border border-white/10">
-                  {!isCalibrated ? (
-                    <span className="text-red-400 animate-pulse font-medium text-xs">
-                      {t('calibrationLabel')} {calibrationProgress}%
-                    </span>
-                  ) : isPaused ? (
-                    <span className="text-blue-400 font-medium text-xs">{t('timerPaused')}</span>
-                  ) : (
-                    <>
-                      <Activity className={`w-3.5 h-3.5 ${poseState === 'correct' ? 'text-flow-green animate-spin' : 'text-yellow-500 animate-pulse'}`} />
-                      <span className="font-mono text-white text-xs font-medium">
-                        {t('holdLabel')} <b className={poseState === 'correct' ? 'text-flow-green' : 'text-yellow-500'}>
-                          00:{holdTime < 10 ? `0${holdTime}` : holdTime}
-                        </b> / 00:{(currentStep.duration || 10) < 10 ? `0${currentStep.duration || 10}` : currentStep.duration || 10} {t('secondsLabel')}
+
+                {/* Progress bar + Hold / Calibration pill */}
+                <div className="w-full max-w-md px-2 text-center flex flex-col items-center gap-1.5">
+                  <p className="text-xs uppercase tracking-widest text-gray-300 font-semibold">
+                    {t('stepCount', { step: currentStepIndex + 1, total: steps.length })}
+                  </p>
+                  <div className="w-full bg-gray-800/80 h-2 rounded-full overflow-hidden border border-gray-700 backdrop-blur-sm">
+                    <div
+                      className={`h-full rounded-full transition-all duration-300 ${poseState === 'correct' ? 'bg-gradient-to-r from-flow-green to-emerald-400 shadow-[0_0_12px_#2ea44f]' : poseState === 'unvalidated' ? 'bg-sky-400' : 'bg-yellow-500'}`}
+                      style={{ width: `${(holdTime / (currentStep.duration || 10)) * 100}%` }}
+                    ></div>
+                  </div>
+                  <div className="mt-0.5 inline-flex items-center justify-center space-x-2 bg-black/70 px-3.5 py-1 rounded-full backdrop-blur-md border border-white/10 whitespace-nowrap">
+                    {!isCalibrated ? (
+                      <span className="text-red-400 animate-pulse font-medium text-xs">
+                        {t('calibrationLabel')} {calibrationProgress}%
                       </span>
-                    </>
-                  )}
+                    ) : isPaused ? (
+                      <span className="text-blue-400 font-medium text-xs">{t('timerPaused')}</span>
+                    ) : (
+                      <>
+                        <Activity className={`w-3.5 h-3.5 flex-shrink-0 ${poseState === 'correct' ? 'text-flow-green animate-spin' : 'text-yellow-500 animate-pulse'}`} />
+                        <span className="font-mono text-white text-xs font-medium">
+                          {t('holdLabel')} <b className={poseState === 'correct' ? 'text-flow-green' : 'text-yellow-500'}>
+                            00:{holdTime < 10 ? `0${holdTime}` : holdTime}
+                          </b> / 00:{(currentStep.duration || 10) < 10 ? `0${currentStep.duration || 10}` : currentStep.duration || 10} {t('secondsLabel')}
+                        </span>
+                      </>
+                    )}
+                  </div>
                 </div>
               </div>
 

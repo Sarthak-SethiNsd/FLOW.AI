@@ -1,6 +1,6 @@
 'use client';
 
-import React from 'react';
+import React, { useSyncExternalStore } from 'react';
 import Header from '@/components/Header';
 import Chatbot from '@/components/Chatbot';
 import PoseSelectorDropdown from '@/components/PoseSelectorDropdown';
@@ -9,9 +9,14 @@ import { Sparkles } from 'lucide-react';
 import Link from 'next/link';
 import { useLanguage } from '@/context/LanguageContext';
 
+const emptySubscribe = () => () => {};
+const getClientYear = () => new Date().getFullYear();
+const getServerYear = () => 2026;
+
 export default function HomePage() {
   const asanas = getAllAsanas();
   const { t } = useLanguage();
+  const copyrightYear = useSyncExternalStore(emptySubscribe, getClientYear, getServerYear);
 
   return (
     <div className="min-h-screen md:h-screen bg-background text-foreground flex flex-col justify-between md:overflow-hidden select-none">
@@ -78,7 +83,7 @@ export default function HomePage() {
 
       {/* Footer */}
       <footer className="bg-[#161b22] border-t border-[#30363d] px-8 py-4 text-center text-xs text-gray-500 flex-shrink-0">
-        <p>&copy; {new Date().getFullYear()} {t('footerText')}</p>
+        <p>&copy; {copyrightYear} {t('footerText')}</p>
       </footer>
     </div>
   );

@@ -284,3 +284,41 @@ test('Phase 11 DEF-002: Watch Mode step selector buttons expose visible focus-vi
     assert.match(btn, /focus-visible:ring-offset-2/);
   }
 });
+
+// ---------------------------------------------------------------------------
+// 9. Phase 13 Production Defect Regression Tests (DEF-001, DEF-002)
+// ---------------------------------------------------------------------------
+test('Phase 13 DEF-001: Homepage avoids SSR/client hydration mismatch on copyright year', () => {
+  const pageSrc = fs.readFileSync(path.join(ROOT, 'src/app/page.js'), 'utf8');
+
+  // Must not suppress hydration warnings or interpolate live Date directly in JSX
+  assert.doesNotMatch(pageSrc, /suppressHydrationWarning/);
+  assert.doesNotMatch(pageSrc, /<p>&copy; \{new Date\(\)\.getFullYear\(\)\}/);
+
+  // Must use useSyncExternalStore with a deterministic server snapshot
+  assert.match(pageSrc, /useSyncExternalStore\(emptySubscribe,\s*getClientYear,\s*getServerYear\)/);
+  assert.match(pageSrc, /const getServerYear = \(\) => 2026;/);
+  assert.match(pageSrc, /<p>&copy; \{copyrightYear\} \{t\('footerText'\)\}<\/p>/);
+});
+
+test('Phase 13 DEF-002: Header and Practice Mode prevent mobile horizontal overflow and HUD overlap', () => {
+  const headerSrc = fs.readFileSync(path.join(ROOT, 'src/components/Header.js'), 'utf8');
+  const practiceSrc = fs.readFileSync(
+    path.join(ROOT, 'src/app/pose/[id]/practice/PracticeClient.js'),
+    'utf8'
+  );
+
+  // Header wraps cleanly on narrow mobile viewports and protects camera status pill
+  assert.match(headerSrc, /<header className="[^"]*flex-wrap[^"]*min-w-0/);
+  assert.match(headerSrc, /title=\{cameraConnected \? t\('cameraConnected'\) : t\('cameraDenied'\)\}/);
+  assert.match(headerSrc, /aria-label=\{cameraConnected \? t\('cameraConnected'\) : t\('cameraDenied'\)\}/);
+
+  // Practice Mode prevents horizontal page overflow and keeps dual-view panes constrained
+  assert.match(practiceSrc, /overflow-x-hidden flex flex-col md:overflow-hidden/);
+  assert.match(practiceSrc, /relative flex-1 min-h-0 min-w-0 w-full flex flex-col md:flex-row/);
+
+  // Caption, step progress bar, and calibration/hold pill are stacked in one flex column
+  assert.match(practiceSrc, /flex flex-col items-center gap-2\.5 pointer-events-none/);
+  assert.match(practiceSrc, /inline-flex items-center justify-center space-x-2 bg-black\/70/);
+  assert.doesNotMatch(practiceSrc, /flex items-center justify-center space-x-2 bg-black\/60[^"]*inline-flex/);
+});
